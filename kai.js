@@ -8,7 +8,7 @@ const SIGMOID = 2;
 const TANH = 3;
 
 // KAI Setup Constants
-// KAI Inputs(9):  [Target relative X,
+// KAI Inputs(10):  [Target relative X,
 //                  Target relative Z,
 //                  Target Forward velocity, 
 //                  Target Sideways velocity,
@@ -16,13 +16,14 @@ const TANH = 3;
 //                  Sideways velocity,
 //                  Tank angular velocity,
 //                  Turret relative angle,
-//                  Reload progress]
-// KAI Outputs(7): [-1: Backward 0: nothing 1: Forward,
+//                  Reload progress,
+//                  Blocked by terrain]
+// KAI Outputs(4): [-1: Backward 0: nothing 1: Forward,
 //                  -1: Chassis Left 0: nothing 1: Chassis Right,
 //                  -1: Turret Left 0: nothing 1: Turret Right,
 //                  Turret Shoot]
 
-const inN = 9;
+const inN = 10;
 const layers = [ Array(8).fill(LEAKY_RELU), Array(8).fill(LEAKY_RELU), [TANH, TANH, TANH, SIGMOID]];
 const weights = null;
 const trainingDataSet = [];

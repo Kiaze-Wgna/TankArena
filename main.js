@@ -1,13 +1,15 @@
 import * as THREE from "three";
 import { Explosion } from "./explosion.js";
 import { KAI } from "./kai.js";
+import { KAITrainingDashboard } from "./kaiDashboard.js";
 import { GLTFLoader } from "jsm/loaders/GLTFLoader.js";
 import { RGBELoader } from "jsm/loaders/RGBELoader.js";
 import {OrbitControls} from "jsm/controls/OrbitControls.js"
 
 //constants
-const locked = true;
-const kaiTesting = false;
+const locked = false;
+const kaiTesting = true;
+const resumeTraining = false;
 const tankWidth=3.7
 const chassisBoxLength=690
 const chassisBoxWidth=463
@@ -35,7 +37,11 @@ const chunkSpawnScale = 0.15;
 const turretRotationSpeed = 0.015;
 const tankStartingHealth = 100;
 const projectileDamage = 25;
-const framesPerGeneration = 9999999;
+const framesPerGeneration = 1800;
+const trainingReturnGamma = 0.99;
+const sectionPerGeneration = 9;
+const sectionSeparationDistance = 500;
+const checkpointKey = "KAI-TA-checkpoint";
 
 function randnum(lowerLimit,upperLimit) {
     return lowerLimit + (Math.random() * (upperLimit-lowerLimit));
@@ -269,6 +275,7 @@ class Projectile{
                 this.bullet.position.y+=this.speedY * this.tank.game.time * this.tank.pixelPerMeter; 
                 this.bullet.position.z+=this.speedZ * this.tank.game.time * this.tank.pixelPerMeter; 
                 for (let tank of this.tank.game.tankList) {
+                    if (tank == this.tank) continue;
                     if (getDistance(tank.obj.position, this.bullet.position) < tankHitboxRadius) {
                         if (tank.hit()){
                             this.dead = true;
@@ -320,55 +327,339 @@ class Projectile{
 class KAITrainer{
     constructor(game){
         this.game = game;
-        this.initializeTraining(new KAI());
-    }
-    initializeTraining(kai){
-        this.target = new ScriptedEnemy(this.game, false);
-        this.kaiTank = new Enemy(this.game, false);
-        this.target.setTarget(this.kaiTank.tank);
-        this.kaiTank.setTarget(this.target.tank);
-        this.kaiTank.kai = kai;
-        this.experiences = [];
+        this.kai = new KAI();
+        this.sections = [];
         this.currentFrame = 0;
-        this.aimError = this.getAimError();
+        this.generation = 0;
+        this.trainingHistory = [];
+        this.started = false;
+        if (resumeTraining) {
+            this.loadCheckpoint();
+        }
+        this.createSections(sectionPerGeneration);
+        this.initializeTraining();
+        this.dashboard = new KAITrainingDashboard(this, framesPerGeneration);
+    }
+    createSections(sectionPerGeneration){
+        let direction = 0; // 0: right 1: up 2: left 3: down
+        let distanceLimit = 1;
+        let distance = distanceLimit;
+        let increaseLimit = false;
+        let curQuadrantX = 0;
+        let curQuadrantY = 0;
+        this.sections.push(
+            new KAISectionTrainer(this.game, curQuadrantX, curQuadrantY)
+        );
+        sectionPerGeneration--;
+        while(sectionPerGeneration > 0) {
+            if (distance == 0) { // change direction
+                direction++;
+                if (direction >= 4) {
+                    direction = 0;
+                }
+                if (increaseLimit) {
+                    increaseLimit = false;
+                    distanceLimit++;
+                } else {
+                    increaseLimit = true;
+                }
+                distance = distanceLimit;
+            }
+            if (direction == 0) {
+                curQuadrantX++;
+            } else if (direction == 1) {
+                curQuadrantY++;
+            } else if (direction == 2) {
+                curQuadrantX--;
+            } else if (direction == 3) {
+                curQuadrantY--;
+            }
+            this.sections.push(
+                new KAISectionTrainer(this.game, curQuadrantX, curQuadrantY)
+            );
+            distance--;
+            sectionPerGeneration--;
+        }
+    }
+    initializeTraining(){
+        for (const section of this.sections) {
+            section.initializeTraining(this.kai);
+        }
+        this.currentFrame = 0;
+    }
+    isReady(){
+        return Boolean(this.game.envMap) &&
+            this.sections.every(section =>
+                section.kaiTank.tank.isReady() &&
+                section.target.tank.isReady()
+            );
+    }
+
+    startTraining(){
+        if (this.isReady()){
+            this.started = true;
+        }
+    }
+    loadCheckpoint(){
+        const stored = localStorage.getItem(checkpointKey);
+
+        if (stored === null){
+            return false;
+        }
+
+        const checkpoint = JSON.parse(stored);
+
+        this.kai.initiateModel(checkpoint.model);
+        this.generation = checkpoint.generation;
+        this.trainingHistory = checkpoint.trainingHistory;
+
+        return true;
+    }
+    getCheckpoint(){
+        return {
+            generation: this.generation,
+            model: this.kai.storeModel(),
+            trainingHistory: this.trainingHistory
+        };
+    }
+    saveCheckpoint(){
+        const checkpoint = this.getCheckpoint();
+
+        try {
+            localStorage.setItem(
+                checkpointKey,
+                JSON.stringify(checkpoint)
+            );
+        } catch (error){
+            console.error("Failed to save checkpoint:", error);
+        }
     }
     update(){
+        if (!this.started) {
+            this.dashboard.update();
+            return;
+        }
         if (this.currentFrame == framesPerGeneration){
-            this.initializeTraining(this.getNewModel());
+            this.currentFrame = -1;
         }
-        const projectileCount = this.kaiTank.tank.projectiles.length;
-        this.target.update();
-        this.kaiTank.update();
-        let createdProjectile = null;
-        if (this.kaiTank.tank.projectiles.length > projectileCount){
-            createdProjectile = this.kaiTank.tank.projectiles[this.kaiTank.tank.projectiles.length - 1];
+        if (this.currentFrame == -1) {
+            if (!this.sections.some(section => section.hasPendingEffects())) {
+                this.trainNewModel()
+                this.initializeTraining();
+            }
         }
-        this.experiences.push(
-            new KAIActionExperience(
-                this.currentFrame,
-                this,
-                createdProjectile,
-                [...this.kaiTank.kai_input],
-                [...this.kaiTank.kai.outputs],
-            )
-        )
-        for (const experience of this.experiences){
-            experience.update();
+        for (const section of this.sections) {
+            section.update(this.currentFrame);
         }
-        this.currentFrame++;
+        if (this.currentFrame >= 0) {
+            this.currentFrame++;
+        }
+        this.dashboard.update();
     }
-    getNewModel(){
+    getDirectionalGradient(output, action, reward){
+        const x = output;
+        const k = Math.log(90);
+
+        // Probabilities
+        const neutral = 0.9 - 0.81 * x ** 2;
+        const remaining = 1 - neutral;
+        const sigmoid = 1 / (1 + Math.exp(-k * x));
+
+        const left = remaining * (1 - sigmoid);
+        const right = remaining * sigmoid;
+
+        // Derivatives
+        const dNeutral = -1.62 * x;
+        const dRemaining = 1.62 * x;
+        const dSigmoid = k * sigmoid * (1 - sigmoid);
+
+        const dLeft =
+            dRemaining * (1 - sigmoid) -
+            remaining * dSigmoid;
+
+        const dRight =
+            dRemaining * sigmoid +
+            remaining * dSigmoid;
+
+        // Policy gradient
+        if (action === -1){
+            return -reward * dLeft / left;
+        } else if (action === 0){
+            return -reward * dNeutral / neutral;
+        } else if (action === 1){
+            return -reward * dRight / right;
+        }
+    }
+    getShootingGradient(output, action, reward){
+        const epsilon = 1e-7;
+        const p = Math.max(epsilon, Math.min(1 - epsilon, output));
+
+        if (action === 1){
+            return -reward / p;
+        }
+
+        return reward / (1 - p);
+    }
+    getPolicyGradients(outputs, actions, reward){
+        return [
+            this.getDirectionalGradient(outputs[0], actions[0], reward),
+            this.getDirectionalGradient(outputs[1], actions[1], reward),
+            this.getDirectionalGradient(outputs[2], actions[2], reward),
+            this.getShootingGradient(outputs[3], actions[3], reward),
+        ]
+    }
+    getTrainingStatistics(){
+        let experienceCount = 0;
+        let hits = 0;
+        let misses = 0;
+        let totalReward = 0;
+        let totalAimError = 0;
+        let targetsDestroyed = 0;
+
+        for (const section of this.sections){
+            if (section.target.tank.dead){
+                targetsDestroyed++;
+            }
+
+            for (const experience of section.experiences){
+                experienceCount++;
+
+                totalReward += experience.aimRewards +
+                            experience.projRewards;
+
+                totalAimError += experience.aimError;
+
+                if (experience.results[1] === 2){
+                    hits++;
+                } else if (experience.results[1] === 1){
+                    misses++;
+                }
+            }
+        }
+
+        const shots = hits + misses;
+
+        return {
+            generation: this.generation,
+            experiences: experienceCount,
+            shots: shots,
+            hits: hits,
+            misses: misses,
+            hitRate: shots > 0 ? hits / shots : null,
+            targetsDestroyed: targetsDestroyed,
+            averageAimError: experienceCount > 0 ?
+                totalAimError / experienceCount * 180 / Math.PI : null,
+            averageReward: experienceCount > 0 ?
+                totalReward / experienceCount : null,
+            totalReward: totalReward
+        };
+    }
+    trainNewModel(){
+        for (const section of this.sections) {
+            section.calculateRewards();
+        }
+        const statistics = this.getTrainingStatistics();
+        this.trainingHistory.push(statistics);
+        console.table([statistics]);
+        for (const section of this.sections) {
+            for (const experience of section.experiences) {
+                this.kai.calculate(experience.state);
+
+                const gradients = this.getPolicyGradients(
+                    this.kai.outputs,
+                    experience.action,
+                    experience.rewards
+                );
+
+                this.kai.distributeError(gradients);
+            }
+        }
+        this.kai.updateWB();
+        this.generation++
+        this.saveCheckpoint();
+    }
+}
+class KAISectionTrainer{
+    constructor(game, quadrantX, quadrantY){
+        this.game = game;
+        this.quadrantX = quadrantX;
+        this.quadrantY = quadrantY;
+        this.centerX = quadrantX * sectionSeparationDistance;
+        this.centerY = quadrantY * sectionSeparationDistance;
+        this.target = new ScriptedEnemy(this.game, false, [this.centerX, this.centerY]);
+        this.kaiTank = new Enemy(this.game, false);
+        this.kaiTank.setTarget(this.target.tank);
+        this.target.setTarget(this.kaiTank.tank);
+    }
+    initializeTraining(kai){
+        this.target.tank.reset();
+        this.kaiTank.tank.reset();
+        this.kaiTank.kai = kai;
+        this.experiences = [];
+        this.aimError = this.getAimError();
+    }
+    hasPendingEffects(){
+        for (const tank of [this.target.tank, this.kaiTank.tank]){
+            if (tank.projectiles.length > 0){
+                return true;
+            }
+
+            if (tank.dead && (tank.explosion == null || !tank.explosion.dead)){
+                return true;
+            }
+        }
+
+        return false;
+    }
+    update(currentFrame){
+        if (this.target.tank.dead || this.kaiTank.tank.dead || currentFrame == -1){
+            for (const tank of [this.target.tank, this.kaiTank.tank]){
+                tank.updateProjectiles();
+                if (tank.dead && (tank.explosion == null || !tank.explosion.dead)){
+                    tank.updateState();
+                }
+            }
+            for (const experience of this.experiences){
+                experience.update();
+            }
+        } else {
+            this.target.update();
+            const createdProjectile = this.kaiTank.update();
+            this.experiences.push(
+                new KAIActionExperience(
+                    currentFrame,
+                    this,
+                    createdProjectile,
+                    [...this.kaiTank.kai_input],
+                    [...this.kaiTank.kai_actions],
+                )
+            )
+            for (const experience of this.experiences){
+                experience.update();
+            }
+        }
+    }
+    updateRewardsReturn() {
+        let discountedReturn = 0;
+
+        for (let i = this.experiences.length - 1 ; i >= 0; i--) {
+            discountedReturn = this.experiences[i].projRewards + trainingReturnGamma * discountedReturn;
+            this.experiences[i].rewards = this.experiences[i].aimRewards + discountedReturn;
+        }
+    }
+    calculateRewards(){
         for (const experience of this.experiences){
             experience.updateRewards();
         }
-        return new KAI()
+
+        this.updateRewardsReturn();
     }
     getAimError() {
         const dx = this.target.tank.obj.position.x - this.kaiTank.tank.obj.position.x;
         const dz = this.target.tank.obj.position.z - this.kaiTank.tank.obj.position.z;
 
         const targetAngle = Math.atan2(dx, dz);
-        const turretAngle = this.kaiTank.tank.turretPivot.rotation.y + this.kaiTank.tank.rotation.y;
+        const turretAngle = this.kaiTank.tank.turretPivot.rotation.y + this.kaiTank.tank.rotation;
 
         let error = targetAngle - turretAngle;
 
@@ -402,6 +693,7 @@ class KAIActionExperience{
 
         const aimImprovements = trainer.aimError - trainer.getAimError()
         trainer.aimError = trainer.getAimError()
+        this.aimError = trainer.aimError;
 
         // Projectile Result: null: does not exist 0: still flying 1: didnt hit, 2: hit target\
         if (this.projectile == null){
@@ -410,14 +702,16 @@ class KAIActionExperience{
         return [aimImprovements, 0]// and more
     }
     updateRewards(){
-        this.rewards = 0;
         // Aim Improvements Rewards
-        this.rewards += 0.1 * this.results[0];
+        this.aimRewards = 0.1 * this.results[0];
+        // Projectile Result Rewards
+        this.projRewards = 0;
         if (this.results[1] == 1) {
-            this.rewards -= 2;
+            this.projRewards -= 2;
         } else if (this.results[1] == 2) {
-            this.rewards += 10;
+            this.projRewards += 10;
         }
+        this.rewards = this.aimRewards + this.projRewards;
     }
 }
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -425,9 +719,9 @@ class KAIActionExperience{
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 class ScriptedEnemy{
-    constructor(game,showHitbox){
+    constructor(game,showHitbox, startPosition = playerStartPosition){
         this.game=game;
-        this.tank=new Tank(this.game,this.game.terrain,physicsSettings,playerStartPosition,showHitbox);
+        this.tank=new Tank(this.game,this.game.terrain,physicsSettings,startPosition,showHitbox);
         this.controls = [false,false,false,false,false,false,false];
     }
     setTarget(target){
@@ -472,17 +766,65 @@ class Enemy{
         this.game=game;
         this.showHitbox = showHitbox;
         this.kai_input = [0,0,0,0,0,0,0,0,0];
+        this.kai_actions = [0,0,0,0]
         this.kai = new KAI()
     }
     setTarget(target){
-        this.target=target;
-        const startPosition = [randnum(this.target.obj.position.x - (enemyspawnrange * this.game.pixelPerMeter),
-                                        this.target.obj.position.x + (enemyspawnrange * this.game.pixelPerMeter)),
-                                randnum(this.target.obj.position.z - (enemyspawnrange * this.game.pixelPerMeter),
-                                        this.target.obj.position.z + (enemyspawnrange * this.game.pixelPerMeter))]
-        this.tank=new Tank(this.game,this.game.terrain,physicsSettings,startPosition,this.showHitbox);
+        this.target = target;
+        const targetX = this.target.obj.position.x / this.game.pixelPerMeter;
+        const targetZ = this.target.obj.position.z / this.game.pixelPerMeter;
+
+        const startPosition = [
+            targetX + randnum(-enemyspawnrange, enemyspawnrange),
+            targetZ + randnum(-enemyspawnrange, enemyspawnrange)
+        ];
+        this.tank = new Tank(
+            this.game,
+            this.game.terrain,
+            physicsSettings,
+            startPosition,
+            this.showHitbox
+        );
+
+        this.tank.updateProjection();
     }
-    getKAIInputs(){
+    updateGunElevation(){
+        const targetPosition = new THREE.Vector3();
+        this.target.turretPivot.getWorldPosition(targetPosition);
+
+        this.tank.turretPivot.worldToLocal(targetPosition);
+
+        const offset = targetPosition.sub(this.tank.gunPivot.position);
+
+        const horizontalDistance = Math.hypot(offset.x, offset.z);
+
+        this.tank.gunPivot.rotation.x =
+            -Math.atan2(offset.y, horizontalDistance);
+    }
+    getTurretRaycast(){
+        const start = new THREE.Vector3();
+        const end = new THREE.Vector3();
+
+        this.tank.turretPivot.getWorldPosition(start);
+        this.target.turretPivot.getWorldPosition(end);
+
+        const distance = start.distanceTo(end);
+        const stepSize = 0.5 * this.tank.pixelPerMeter;
+        const steps = Math.max(2, Math.ceil(distance / stepSize));
+
+        const position = new THREE.Vector3();
+
+        for (let i = 1; i < steps; i++){
+            position.lerpVectors(start, end, i / steps);
+
+            if (this.tank.terrain.heightAt(position.x, position.z) >= position.y){
+                return 0;
+            }
+        }
+
+        return 1;
+    }
+    getKAIInputs() {
         // Direction vectors of the tank
         const forward = new THREE.Vector3(0, 0, 1);
         const right = new THREE.Vector3(1, 0, 0);
@@ -519,45 +861,77 @@ class Enemy{
         }
 
         return [
-            targetX / this.game.pixelPerMeter,
-            targetZ / this.game.pixelPerMeter,
-            targetForwardVelocity,
-            targetSidewaysVelocity,
-            forwardVelocity,
-            sidewaysVelocity,
-            this.tank.angVelY,
-            turretRelativeAngle,
-            reloadProgress
+            targetX / (this.game.pixelPerMeter * enemyspawnrange),
+            targetZ / (this.game.pixelPerMeter * enemyspawnrange),
+            targetForwardVelocity / maxVelocity,
+            targetSidewaysVelocity / maxVelocity,
+            forwardVelocity / maxVelocity,
+            sidewaysVelocity / maxVelocity,
+            this.tank.angVelY / maxAngVel,
+            turretRelativeAngle / Math.PI,
+            reloadProgress,
+            this.getTurretRaycast()
         ];
     }
+    getStochasticProbabilities(x){
+        const neutral = 0.9 - 0.81 * x ** 2;
+        const remaining = 1 - neutral;
+
+        const right = remaining / (1 + Math.exp(-Math.log(90) * x));
+        const left = remaining - right;
+
+        return [left, neutral, right];
+    }
+    getStochasticAction(x){
+        const stochasticProbability = this.getStochasticProbabilities(x);
+        let ran = Math.random();
+        if (ran < stochasticProbability[0]) { // left
+            return -1;
+        } else if (ran < stochasticProbability[0] + stochasticProbability[1]) { // neutral
+            return 0;
+        }// right
+        return 1;
+    }
+    getActions(kaiOutputs) {
+        return [
+            this.getStochasticAction(kaiOutputs[0]),
+            this.getStochasticAction(kaiOutputs[1]),
+            this.getStochasticAction(kaiOutputs[2]),
+            Math.random() < kaiOutputs[3] ? 1 : 0
+        ]
+    }
     update(){
+        let createdProjectile = null;
         this.tank.updateState()
         if (!this.tank.dead) {
             this.kai_input = this.getKAIInputs();
-            this.kai.calculate(this.kai_input)
-            if (this.kai.outputs[0] > 0.5){
+            this.kai.calculate(this.kai_input);
+            this.kai_actions = this.getActions(this.kai.outputs);
+            if (this.kai_actions[0] == 1){
                 this.tank.forwards()
             }
-            if (this.kai.outputs[0] < -0.5){
+            if (this.kai_actions[0] == -1){
                 this.tank.backwards()
             }
-            if (this.kai.outputs[1] > 0.5){
+            if (this.kai_actions[1] == 1){
                 this.tank.right()
             }
-            if (this.kai.outputs[1] < -0.5){
+            if (this.kai_actions[1] == -1){
                 this.tank.left()
             }
-            if (this.kai.outputs[2] > 0.5){
+            if (this.kai_actions[2] == 1){
                 this.tank.turretRight()
             }
-            if (this.kai.outputs[2] < -0.5){
+            if (this.kai_actions[2] == -1){
                 this.tank.turretLeft()
             }
-            if (this.kai.outputs[3] > 0.5){
-                this.tank.shoot();
+            this.updateGunElevation();         
+            if (this.kai_actions[3] == 1){
+                createdProjectile = this.tank.shoot();
             }
         }
         this.tank.update()
+        return createdProjectile;
     }
 };
 
@@ -703,6 +1077,7 @@ class Tank{
             this.fireSound.setVolume(1.0);
         });
 
+        this.modelsLoaded = 0;
         this.loadModels();
 
         this.cosf=settings[7]
@@ -725,15 +1100,59 @@ class Tank{
         this.angVelY=0
         this.rotation=0
 
-        this.obj.position.x=startPosition[0]
-        this.obj.position.y=0
-        this.obj.position.z=startPosition[1]
+        this.startPosition=startPosition;
+        this.obj.position.x=startPosition[0] * this.game.pixelPerMeter;
+        this.obj.position.y=0;
+        this.obj.position.z=startPosition[1] * this.game.pixelPerMeter;
         this.yawQuat = new THREE.Quaternion();
         this.tiltQuat = new THREE.Quaternion();
         this.finalQuat = this.yawQuat.clone().multiply(this.tiltQuat);
 
         this.updateState()
-    } 
+    }
+    reset() {
+        // Health
+        this.hp = tankStartingHealth;
+        this.dead = false;
+        this.explosion = null;
+
+        // Reload
+        this.armed = false;
+        this.reload = projectileReloadTime;
+        this.projectiles=[];//
+
+        // Linear movement
+        this.forces = [0,0,0];
+        this.acceleration = [0,0,0];
+        this.velocity.set(0,0,0);
+        this.totalVelocity = 0;
+        this.prevVelocity = 0;
+
+        // Angular movement
+        this.torqueY = 0;
+        this.angAccY = 0;
+        this.prevAngVel = 0;
+        this.angVelY = 0;
+        this.rotation = 0;
+
+        // Position and orientation
+        this.obj.position.set(
+            this.startPosition[0] * this.pixelPerMeter,
+            0,
+            this.startPosition[1] * this.pixelPerMeter
+        );
+
+        this.yawQuat.identity();
+        this.tiltQuat.identity();
+        this.finalQuat.identity();
+
+        this.obj.quaternion.identity();
+        this.turretPivot.rotation.set(0,0,0);
+        this.gunPivot.rotation.set(0,0,0);
+
+        this.updateProjection();
+        this.updateState();
+    }
     hit() {
         if (this.hp <= projectileDamage) {
             this.hp = 0;
@@ -757,6 +1176,7 @@ class Tank{
                 }
             });
             this.obj.add(gltf.scene);
+            this.modelsLoaded++;
         });
         this.game.loader.load("/assets/turret.glb", (gltf) => {
             gltf.scene.traverse((child) => {
@@ -769,6 +1189,7 @@ class Tank{
                 }
             });
             this.turret.add(gltf.scene);
+            this.modelsLoaded++;
         });
         this.game.loader.load("/assets/gun.glb", (gltf) => {
             gltf.scene.traverse((child) => {
@@ -781,7 +1202,17 @@ class Tank{
                 }
             });
             this.gun.add(gltf.scene);
+            this.modelsLoaded++;
         });
+    }
+    isReady(){
+        return this.modelsLoaded === 3 &&
+            [
+                this.trackSound,
+                this.accSound,
+                this.decSound,
+                this.fireSound
+            ].every(sound => Boolean(sound.buffer));
     }
     update(){
         if (!this.dead){
@@ -815,9 +1246,12 @@ class Tank{
             this.gunPivot.getWorldQuaternion(gunRotation);
             var gunPosition= new THREE.Vector3();
             this.gunPivot.getWorldPosition(gunPosition);
-            this.projectiles.push(new Projectile(this,gunRotation,gunPosition))
+            const projectile = new Projectile(this,gunRotation,gunPosition);
+            this.projectiles.push(projectile);
             this.fireSound.play();
+            return projectile;
         }
+        return null;
     }
     updateState(){
         if (this.dead) {
@@ -972,7 +1406,7 @@ class Camera{
         this.fov = 75;
         this.aspect = this.game.width/this.game.height;
         this.nearLimit = 0.1; //<near no render
-        this.farLimit = 70000; //>far no render
+        this.farLimit = 700000; //>far no render
         this.camera = new THREE.PerspectiveCamera(this.fov,this.aspect,this.nearLimit,this.farLimit);
         this.listener = new THREE.AudioListener();
         this.camera.add(this.listener);
@@ -1015,7 +1449,7 @@ class Camera{
                 }
             }, { passive: false });
         } else{
-            this.camera.position.set(0,9000,-8000);
+            this.camera.position.set(0,90000,-90000);
             this.controls = new OrbitControls(this.camera, this.game.renderer.domElement)
         }
         
@@ -1044,8 +1478,40 @@ class Game{
         this.renderer = new THREE.WebGLRenderer({antialias:true});
         this.renderer.shadowMap.enabled = true;
         this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-        this.renderer.setSize(this.width,this.height);
-        document.body.appendChild(this.renderer.domElement);
+        if (kaiTesting){
+            this.trainingLayout = document.createElement("div");
+            this.trainingLayout.id = "kai-training-layout";
+
+            Object.assign(this.trainingLayout.style, {
+                position: "fixed",
+                inset: "0",
+                display: "grid",
+                gridTemplateColumns: "minmax(0, 1fr) clamp(300px, 25vw, 420px)",
+                gridTemplateRows: "minmax(0, 1fr)",
+                overflow: "hidden"
+            });
+
+            this.gameViewport = document.createElement("div");
+
+            Object.assign(this.gameViewport.style, {
+                minWidth: "0",
+                minHeight: "0",
+                overflow: "hidden"
+            });
+
+            this.trainingLayout.appendChild(this.gameViewport);
+            document.body.appendChild(this.trainingLayout);
+
+            this.gameViewport.appendChild(this.renderer.domElement);
+
+            this.width = this.gameViewport.clientWidth;
+            this.height = this.gameViewport.clientHeight;
+        } else {
+            document.body.appendChild(this.renderer.domElement);
+        }
+
+        this.renderer.domElement.style.display = "block";
+        this.renderer.setSize(this.width, this.height);
         // Scene
         this.scene = new THREE.Scene();
         this.sun = new THREE.DirectionalLight(0xffffff, 1);
@@ -1105,13 +1571,26 @@ class Game{
             this.enemy = new Enemy(this,true);
             this.enemy.setTarget(this.player.tank);
         }
-        
+        if (kaiTesting){
+            this.viewportObserver = new ResizeObserver(() => {
+                this.resize();
+            });
+
+            this.viewportObserver.observe(this.gameViewport);
+        }
     }
     resize(newWidth, newHeight){
-        this.width= newWidth;
-        this.height= newHeight;
-        this.camera.camera.aspect=this.width/this.height;
+        if (this.gameViewport){
+            newWidth = this.gameViewport.clientWidth;
+            newHeight = this.gameViewport.clientHeight;
+        }
+
+        this.width = Math.max(1, newWidth);
+        this.height = Math.max(1, newHeight);
+
+        this.camera.camera.aspect = this.width / this.height;
         this.camera.camera.updateProjectionMatrix();
+
         this.renderer.setSize(this.width, this.height);
     }
     update(){
@@ -1120,7 +1599,13 @@ class Game{
             this.last_time=this.hiddenLastTime
             this.hiddenLastTime=0
         }
-        this.time=((this.current_time-this.last_time)/1000)*timescale
+        const elapsedTime = (this.current_time - this.last_time) / 1000;
+
+        this.time = (
+            kaiTesting
+                ? Math.min(elapsedTime, 1 / 30)
+                : elapsedTime
+        ) * timescale;
         this.last_time=this.current_time
         
         if (kaiTesting) {

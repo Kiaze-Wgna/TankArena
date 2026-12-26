@@ -1,0 +1,589 @@
+export class KAITrainingDashboard {
+    constructor(trainer, framesPerGeneration){
+        this.trainer = trainer;
+        this.framesPerGeneration = framesPerGeneration;
+        this.lastStatistics = undefined;
+
+        this.obj = document.createElement("div");
+        this.obj.id = "kai-dashboard";
+
+        this.obj.innerHTML = `
+            <style>
+                #kai-dashboard {
+                    box-sizing: border-box;
+                    min-width: 0;
+                    min-height: 0;
+                    padding: 16px;
+                    overflow: auto;
+
+                    display: flex;
+                    flex-direction: column;
+
+                    background: #ffffff;
+                    border-left: 1px solid #bcbcbc;
+                    color: #222222;
+
+                    font-family: Arial, sans-serif;
+                    font-size: 13px;
+                    font-variant-numeric: tabular-nums;
+                }
+
+                #kai-dashboard .heading {
+                    display: flex;
+                    justify-content: space-between;
+                    align-items: center;
+
+                    font-size: 19px;
+                    font-weight: 600;
+
+                    padding-bottom: 12px;
+                    margin-bottom: 14px;
+                    border-bottom: 1px solid #bcbcbc;
+                }
+
+                #kai-dashboard [data-field="status"] {
+                    font-size: 11px;
+                    font-weight: 500;
+                }
+
+                #kai-dashboard .row {
+                    display: flex;
+                    justify-content: space-between;
+                    align-items: center;
+                }
+
+                #kai-dashboard .label {
+                    font-size: 12px;
+                    color: #555555;
+                }
+
+                #kai-dashboard .progress {
+                    height: 5px;
+                    background: #dddddd;
+                    margin: 8px 0;
+                }
+
+                #kai-dashboard .progress-fill {
+                    height: 100%;
+                    width: 0%;
+                    background: #1f77b4;
+                }
+
+                #kai-dashboard .section {
+                    border-top: 1px solid #bcbcbc;
+                    padding-top: 10px;
+                    margin-top: 10px;
+                }
+
+                #kai-dashboard .metric {
+                    display: flex;
+                    justify-content: space-between;
+                    align-items: center;
+                    padding: 4px 0;
+                }
+
+                #kai-dashboard .value {
+                    font-weight: 500;
+                }
+
+                #kai-dashboard .plots {
+                    flex: 1;
+                    min-height: 270px;
+                    display: grid;
+                    grid-template-rows: repeat(3, minmax(0, 1fr));
+                    gap: 10px;
+                    margin-top: 12px;
+                }
+
+                #kai-dashboard .chart {
+                    min-height: 0;
+                    display: grid;
+                    grid-template-rows: auto minmax(0, 1fr);
+                }
+
+                #kai-dashboard .chart-title {
+                    text-align: center;
+                    font-size: 13px;
+                    margin-bottom: 4px;
+                }
+
+                #kai-dashboard .plot-area {
+                    position: relative;
+                    min-width: 0;
+                    min-height: 0;
+                    overflow: hidden;
+                }
+
+                #kai-dashboard canvas {
+                    position: absolute;
+                    inset: 0;
+                    width: 100%;
+                    height: 100%;
+                }
+                
+                #kai-dashboard .export-controls {
+                    display: flex;
+                    gap: 8px;
+                    border-top: 1px solid #bcbcbc;
+                    padding-top: 12px;
+                    margin-top: 12px;
+                }
+
+                #kai-dashboard button {
+                    flex: 1;
+                    padding: 7px;
+                    background: #f5f5f5;
+                    border: 1px solid #bcbcbc;
+                    border-radius: 3px;
+                    font: inherit;
+                    color: #222222;
+                    cursor: pointer;
+                }
+
+                #kai-dashboard .start-button {
+                    flex: none;
+                    width: 100%;
+                    margin-top: 10px;
+                    background: #1f77b4;
+                    color: white;
+                    border: 1px solid #1a689d;
+                    font-weight: 500;
+                }
+
+                #kai-dashboard .start-button:hover:not(:disabled) {
+                    background: #1a689d;
+                }
+
+                #kai-dashboard .start-button:disabled {
+                    background: #e5e5e5;
+                    color: #888888;
+                    border-color: #cccccc;
+                    cursor: default;
+                }
+
+                #kai-dashboard button:hover {
+                    background: #e5e5e5;
+                }
+
+                @media (max-width: 700px) {
+                    #kai-training-layout {
+                        grid-template-columns: minmax(0, 1fr) !important;
+                        grid-template-rows: minmax(0, 45vh)
+                                            minmax(0, 1fr) !important;
+                    }
+
+                    #kai-dashboard {
+                        border-left: none;
+                        border-top: 1px solid #bcbcbc;
+                    }
+                }
+            </style>
+
+            <div class="heading">
+                <span>KAI-TA Training Dashboard</span>
+                <span data-field="status"></span>
+            </div>
+
+            <div class="row">
+                <span>Generation <b data-field="generation">1</b></span>
+                <span><b data-field="arenas">9</b> arenas</span>
+            </div>
+
+            <div class="progress">
+                <div class="progress-fill" data-field="progressBar"></div>
+            </div>
+
+            <div class="row label">
+                <span data-field="frame"></span>
+                <span data-field="progress"></span>
+            </div>
+
+            <button class="start-button" data-field="start">
+                Start Training
+            </button>
+
+            <div class="section">
+                <div class="label" data-field="resultsTitle">
+                    Awaiting first generation
+                </div>
+
+                ${this.metric("Shot accuracy", "accuracy")}
+                ${this.metric("Mean aim error", "aimError")}
+                ${this.metric("Total reward", "reward")}
+                ${this.metric("Targets destroyed", "targets")}
+                ${this.metric("Hits / shots", "hits")}
+                ${this.metric("Experiences", "experiences")}
+            </div>
+
+            <div class="plots section">
+                ${this.chart("Shot Accuracy (%)", "accuracyChart")}
+                ${this.chart("Mean Aim Error (°)", "aimChart")}
+                ${this.chart("Total Reward", "rewardChart")}
+            </div>
+
+            <div class="export-controls">
+                <button data-field="exportModel">Export Model</button>
+                <button data-field="exportStatistics">Export CSV</button>
+            </div>
+        `;
+
+        this.trainer.game.trainingLayout.appendChild(this.obj);
+
+        this.fields = {};
+
+        for (const element of this.obj.querySelectorAll("[data-field]")){
+            this.fields[element.dataset.field] = element;
+        }
+        
+        this.fields.exportModel.addEventListener("click", () => {
+            this.exportModel();
+        });
+
+        this.fields.exportStatistics.addEventListener("click", () => {
+            this.exportStatistics();
+        });
+
+        this.fields.start.addEventListener("click", () => {
+            this.trainer.startTraining();
+        });
+
+        this.update();
+        this.resizeObserver = new ResizeObserver(() => {
+            this.updateCharts();
+        });
+
+        for (const plot of this.obj.querySelectorAll(".plot-area")){
+            this.resizeObserver.observe(plot);
+        }
+    }
+
+    metric(label, name){
+        return `
+            <div class="metric">
+                <span>${label}</span>
+                <span class="value" data-field="${name}">—</span>
+            </div>
+        `;
+    }
+
+    chart(label, name){
+        return `
+            <div class="chart">
+                <div class="chart-title">${label}</div>
+                <div class="plot-area">
+                    <canvas data-field="${name}"></canvas>
+                </div>
+            </div>
+        `;
+    }
+
+    set(name, value){
+        this.fields[name].textContent = value;
+    }
+
+    update(){
+        const trainer = this.trainer;
+        const stats = trainer.trainingHistory.at(-1) ?? null;
+
+        const resolving = trainer.currentFrame === -1;
+
+        const progress = resolving ? 1 : Math.min(
+            1,
+            trainer.currentFrame / this.framesPerGeneration
+        );
+
+        this.set("generation", trainer.generation + 1);
+        this.set("arenas", trainer.sections.length);
+
+        const ready = trainer.started || trainer.isReady();
+
+        this.fields.start.disabled = !ready || trainer.started;
+
+        if (!ready){
+            this.set("status", "● LOADING");
+            this.fields.status.style.color = "#d97706";
+            this.set("start", "Loading Assets...");
+        } else if (!trainer.started){
+            this.set("status", "● READY");
+            this.fields.status.style.color = "#1f77b4";
+            this.set("start", "Start Training");
+        } else {
+            this.set("status",
+                resolving ? "● RESOLVING" : "● TRAINING"
+            );
+
+            this.fields.status.style.color =
+                resolving ? "#d97706" : "#22863a";
+
+            this.set("start", "Training Started");
+        }
+
+        this.set("frame", resolving
+            ? "Resolving remaining effects..."
+            : `${trainer.currentFrame.toLocaleString()} / ${
+                this.framesPerGeneration.toLocaleString()
+            } frames`
+        );
+
+        this.set("progress", `${(progress * 100).toFixed(1)}%`);
+
+        this.fields.progressBar.style.width = `${progress * 100}%`;
+
+        // Only update historical statistics when a generation finishes.
+        if (this.lastStatistics === stats){
+            return;
+        }
+
+        this.lastStatistics = stats;
+
+        if (stats !== null){
+            this.set("resultsTitle",
+                `GENERATION ${stats.generation + 1} RESULTS`
+            );
+
+            this.set("accuracy", stats.hitRate === null
+                ? "N/A"
+                : `${(stats.hitRate * 100).toFixed(1)}%`
+            );
+
+            this.set("aimError", stats.averageAimError === null
+                ? "N/A"
+                : `${stats.averageAimError.toFixed(1)}°`
+            );
+
+            this.set("reward",
+                `${stats.totalReward >= 0 ? "+" : ""}${
+                    stats.totalReward.toFixed(2)
+                }`
+            );
+
+            this.set("targets",
+                `${stats.targetsDestroyed} / ${trainer.sections.length}`
+            );
+
+            this.set("hits", `${stats.hits} / ${stats.shots}`);
+
+            this.set("experiences",
+                stats.experiences.toLocaleString()
+            );
+        }
+
+        this.updateCharts();
+    }
+
+    updateCharts(){
+        const history = this.trainer.trainingHistory.slice(-120);
+
+        this.drawChart(
+            this.fields.accuracyChart,
+            history.map(s => s.hitRate === null ? null : s.hitRate * 100),
+            "#1f77b4",
+            0, 100, "%"
+        );
+
+        this.drawChart(
+            this.fields.aimChart,
+            history.map(s => s.averageAimError),
+            "#ff7f0e",
+            0, 180, "°"
+        );
+
+        const rewards = history.map(s => s.totalReward);
+
+        this.drawChart(
+            this.fields.rewardChart,
+            rewards,
+            "#2ca02c",
+            Math.min(0, ...rewards),
+            Math.max(1, ...rewards)
+        );
+    }
+
+    drawChart(canvas, data, color, min, max, suffix = ""){
+        const scale = window.devicePixelRatio || 1;
+
+        const w = canvas.clientWidth;
+        const h = canvas.clientHeight;
+
+        if (w < 60 || h < 40) return;
+
+        canvas.width = Math.round(w * scale);
+        canvas.height = Math.round(h * scale);
+
+        const ctx = canvas.getContext("2d");
+        ctx.scale(canvas.width / w, canvas.height / h);
+
+        const left = 40;
+        const right = w - 14;
+        const top = 10;
+        const bottom = h - 18;
+
+        ctx.clearRect(0, 0, w, h);
+
+        ctx.font = "10px Arial";
+        ctx.lineWidth = 0.6;
+        ctx.strokeStyle = "#cccccc";
+        ctx.fillStyle = "#333333";
+
+        // Horizontal grid lines and Y-axis ticks
+        ctx.textAlign = "right";
+
+        for (let i = 0; i <= 4; i++){
+            const y = top + (bottom - top) * i / 4;
+            const value = max - (max - min) * i / 4;
+
+            ctx.beginPath();
+            ctx.moveTo(left, y);
+            ctx.lineTo(right, y);
+            ctx.stroke();
+
+            ctx.fillText(
+                Number(value.toPrecision(3)) + suffix,
+                left - 5,
+                y + 3
+            );
+        }
+
+        // Vertical grid lines and generation ticks
+        const history = this.trainer.trainingHistory.slice(-120);
+
+        const indices = [...new Set(
+            Array.from({length: 5}, (_, i) =>
+                Math.round(i * (history.length - 1) / 4)
+            )
+        )];
+
+        ctx.textAlign = "center";
+
+        if (history.length > 0){
+            for (const index of indices){
+                const x = left +
+                    index / Math.max(1, history.length - 1)
+                    * (right - left);
+
+                ctx.beginPath();
+                ctx.moveTo(x, top);
+                ctx.lineTo(x, bottom);
+                ctx.stroke();
+
+                ctx.fillText(
+                    history[index].generation + 1,
+                    x,
+                    bottom + 13
+                );
+            }
+        }
+
+        // Plot border
+        ctx.strokeStyle = "#333333";
+        ctx.lineWidth = 0.8;
+
+        ctx.strokeRect(
+            left, top,
+            right - left,
+            bottom - top
+        );
+
+        if (!data.some(Number.isFinite)){
+            ctx.fillStyle = "#888888";
+            ctx.textAlign = "center";
+
+            ctx.fillText(
+                "Awaiting data",
+                (left + right) / 2,
+                (top + bottom) / 2
+            );
+
+            return;
+        }
+
+        // Plot data
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = 1.5;
+        ctx.lineJoin = "round";
+
+        ctx.beginPath();
+
+        let started = false;
+        const points = [];
+
+        for (let i = 0; i < data.length; i++){
+            if (!Number.isFinite(data[i])){
+                started = false;
+                continue;
+            }
+
+            const x = left +
+                i / Math.max(1, data.length - 1)
+                * (right - left);
+
+            const y = bottom -
+                (data[i] - min) / (max - min)
+                * (bottom - top);
+
+            if (started){
+                ctx.lineTo(x, y);
+            } else {
+                ctx.moveTo(x, y);
+                started = true;
+            }
+
+            points.push([x, y]);
+        }
+
+        ctx.stroke();
+
+        // Mark latest data point
+        const [x, y] = points.at(-1);
+
+        ctx.beginPath();
+        ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    downloadFile(filename, content, type){
+        const blob = new Blob([content], {type: type});
+        const url = URL.createObjectURL(blob);
+
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = filename;
+
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    exportModel(){
+        const checkpoint = this.trainer.getCheckpoint();
+
+        this.downloadFile(
+            `KAI-TA-Gen-${checkpoint.generation}.json`,
+            JSON.stringify(checkpoint, null, 2),
+            "application/json"
+        );
+    }
+    exportStatistics(){
+        const history = this.trainer.trainingHistory;
+
+        if (history.length === 0) return;
+
+        const columns = Object.keys(history[0]);
+
+        const rows = history.map(stats =>
+            columns.map(column => stats[column] ?? "").join(",")
+        );
+
+        const csv = [
+            columns.join(","),
+            ...rows
+        ].join("\n");
+
+        this.downloadFile(
+            `KAI-TA-Statistics-${this.trainer.generation}.csv`,
+            csv,
+            "text/csv"
+        );
+    }
+}
