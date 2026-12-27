@@ -15,7 +15,7 @@ const TANH = 3;
 //                  Forward velocity, 
 //                  Sideways velocity,
 //                  Tank angular velocity,
-//                  Turret relative angle,
+//                  Signed aiming error,
 //                  Reload progress,
 //                  Blocked by terrain]
 // KAI Outputs(4): [-1: Backward 0: nothing 1: Forward,

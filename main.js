@@ -918,6 +918,13 @@ class Enemy{
             Math.cos(this.tank.turretPivot.rotation.y)
         );
 
+        const targetAngle = Math.atan2(targetX, targetZ);
+
+        const signedAimError = Math.atan2(
+            Math.sin(targetAngle - turretRelativeAngle),
+            Math.cos(targetAngle - turretRelativeAngle)
+        );
+
         if (this.tank.armed){
             var reloadProgress = 1
         } else {
@@ -932,7 +939,7 @@ class Enemy{
             forwardVelocity / maxVelocity,
             sidewaysVelocity / maxVelocity,
             this.tank.angVelY / maxAngVel,
-            turretRelativeAngle / Math.PI,
+            signedAimError / Math.PI,
             reloadProgress,
             this.getTurretRaycast()
         ];
