@@ -6,10 +6,50 @@ import { GLTFLoader } from "jsm/loaders/GLTFLoader.js";
 import { RGBELoader } from "jsm/loaders/RGBELoader.js";
 import {OrbitControls} from "jsm/controls/OrbitControls.js"
 
-//constants
+//control panel
 const locked = false;
 const kaiTesting = true;
 const resumeTraining = false;
+const trainingReturnGamma = 0.99;
+const sectionPerGeneration = 9;
+const sectionSeparationDistance = 500;
+const checkpointKey = "KAI-TA-checkpoint";
+const trainingStages = [
+    {
+        name: "Waiting to Start",
+        actionMask: [false, false, false, false],
+        framesPerGeneration: 0,
+        aimRewardMultiplier: 0,
+        hitReward: 0,
+        missReward: 0
+    },
+    {
+        name: "Turret Aiming",
+        actionMask: [false, false, true, false],
+        framesPerGeneration: 600,
+        aimRewardMultiplier: 1,
+        hitReward: 0,
+        missReward: 0
+    },
+    {
+        name: "Aiming and Shooting",
+        actionMask: [false, false, true, true],
+        framesPerGeneration: 1800,
+        aimRewardMultiplier: 1,
+        hitReward: 10,
+        missReward: -2
+    },
+    {
+        name: "Maneuvering",
+        actionMask: [true, true, true, true],
+        framesPerGeneration: 1800,
+        aimRewardMultiplier: 1,
+        hitReward: 10,
+        missReward: -2
+    }
+];
+
+//constants
 const tankWidth=3.7
 const chassisBoxLength=690
 const chassisBoxWidth=463
@@ -37,11 +77,6 @@ const chunkSpawnScale = 0.15;
 const turretRotationSpeed = 0.015;
 const tankStartingHealth = 100;
 const projectileDamage = 25;
-const framesPerGeneration = 1800;
-const trainingReturnGamma = 0.99;
-const sectionPerGeneration = 9;
-const sectionSeparationDistance = 500;
-const checkpointKey = "KAI-TA-checkpoint";
 
 function randnum(lowerLimit,upperLimit) {
     return lowerLimit + (Math.random() * (upperLimit-lowerLimit));
@@ -332,13 +367,15 @@ class KAITrainer{
         this.currentFrame = 0;
         this.generation = 0;
         this.trainingHistory = [];
-        this.started = false;
+        this.stageIndex = 0;
+        this.pendingStage = 0;
+        this.resumeStageIndex = 1;
         if (resumeTraining) {
             this.loadCheckpoint();
         }
         this.createSections(sectionPerGeneration);
         this.initializeTraining();
-        this.dashboard = new KAITrainingDashboard(this, framesPerGeneration);
+        this.dashboard = new KAITrainingDashboard(this, trainingStages);
     }
     createSections(sectionPerGeneration){
         let direction = 0; // 0: right 1: up 2: left 3: down
@@ -395,9 +432,20 @@ class KAITrainer{
             );
     }
 
-    startTraining(){
-        if (this.isReady()){
-            this.started = true;
+    advanceStage(){
+        if (!this.isReady()) return;
+
+        if (this.pendingStage != 0) return;
+
+        const nextStage = this.stageIndex == 0 ? this.resumeStageIndex : this.stageIndex + 1;
+
+        if (nextStage >= trainingStages.length) return;
+
+        if (this.stageIndex == 0){
+            this.stageIndex = nextStage;
+            this.initializeTraining();
+        } else {
+            this.pendingStage = nextStage;
         }
     }
     loadCheckpoint(){
@@ -410,6 +458,7 @@ class KAITrainer{
         const checkpoint = JSON.parse(stored);
 
         this.kai.initiateModel(checkpoint.model);
+        this.resumeStageIndex = checkpoint.stageIndex || 1;
         this.generation = checkpoint.generation;
         this.trainingHistory = checkpoint.trainingHistory;
 
@@ -417,6 +466,7 @@ class KAITrainer{
     }
     getCheckpoint(){
         return {
+            stageIndex: this.stageIndex === 0 ? this.resumeStageIndex : this.stageIndex,
             generation: this.generation,
             model: this.kai.storeModel(),
             trainingHistory: this.trainingHistory
@@ -435,21 +485,29 @@ class KAITrainer{
         }
     }
     update(){
-        if (!this.started) {
+        if (this.stageIndex == 0) {
             this.dashboard.update();
             return;
         }
-        if (this.currentFrame == framesPerGeneration){
+        if (this.currentFrame >= trainingStages[this.stageIndex].framesPerGeneration){
             this.currentFrame = -1;
         }
         if (this.currentFrame == -1) {
             if (!this.sections.some(section => section.hasPendingEffects())) {
                 this.trainNewModel()
+                if (this.pendingStage != 0){
+                    this.stageIndex = this.pendingStage;
+                    this.pendingStage = 0;
+                }
+                this.saveCheckpoint();
                 this.initializeTraining();
             }
         }
         for (const section of this.sections) {
-            section.update(this.currentFrame);
+            section.update(
+                this.currentFrame,
+                trainingStages[this.stageIndex].actionMask
+            );
         }
         if (this.currentFrame >= 0) {
             this.currentFrame++;
@@ -502,10 +560,10 @@ class KAITrainer{
     }
     getPolicyGradients(outputs, actions, reward){
         return [
-            this.getDirectionalGradient(outputs[0], actions[0], reward),
-            this.getDirectionalGradient(outputs[1], actions[1], reward),
-            this.getDirectionalGradient(outputs[2], actions[2], reward),
-            this.getShootingGradient(outputs[3], actions[3], reward),
+            trainingStages[this.stageIndex].actionMask[0] ? this.getDirectionalGradient(outputs[0], actions[0], reward) : 0,
+            trainingStages[this.stageIndex].actionMask[1] ? this.getDirectionalGradient(outputs[1], actions[1], reward) : 0,
+            trainingStages[this.stageIndex].actionMask[2] ? this.getDirectionalGradient(outputs[2], actions[2], reward) : 0,
+            trainingStages[this.stageIndex].actionMask[3] ? this.getShootingGradient(outputs[3], actions[3], reward) : 0,
         ]
     }
     getTrainingStatistics(){
@@ -540,6 +598,8 @@ class KAITrainer{
         const shots = hits + misses;
 
         return {
+            stageIndex: this.stageIndex,
+            stageName: trainingStages[this.stageIndex].name,
             generation: this.generation,
             experiences: experienceCount,
             shots: shots,
@@ -556,7 +616,7 @@ class KAITrainer{
     }
     trainNewModel(){
         for (const section of this.sections) {
-            section.calculateRewards();
+            section.calculateRewards(trainingStages[this.stageIndex]);
         }
         const statistics = this.getTrainingStatistics();
         this.trainingHistory.push(statistics);
@@ -576,7 +636,6 @@ class KAITrainer{
         }
         this.kai.updateWB();
         this.generation++
-        this.saveCheckpoint();
     }
 }
 class KAISectionTrainer{
@@ -611,7 +670,7 @@ class KAISectionTrainer{
 
         return false;
     }
-    update(currentFrame){
+    update(currentFrame, actionMask){
         if (this.target.tank.dead || this.kaiTank.tank.dead || currentFrame == -1){
             for (const tank of [this.target.tank, this.kaiTank.tank]){
                 tank.updateProjectiles();
@@ -624,7 +683,7 @@ class KAISectionTrainer{
             }
         } else {
             this.target.update();
-            const createdProjectile = this.kaiTank.update();
+            const createdProjectile = this.kaiTank.update(actionMask);
             this.experiences.push(
                 new KAIActionExperience(
                     currentFrame,
@@ -647,9 +706,9 @@ class KAISectionTrainer{
             this.experiences[i].rewards = this.experiences[i].aimRewards + discountedReturn;
         }
     }
-    calculateRewards(){
+    calculateRewards(stage){
         for (const experience of this.experiences){
-            experience.updateRewards();
+            experience.updateRewards(stage);
         }
 
         this.updateRewardsReturn();
@@ -701,15 +760,20 @@ class KAIActionExperience{
         }
         return [aimImprovements, 0]// and more
     }
-    updateRewards(){
-        // Aim Improvements Rewards
-        this.aimRewards = 0.1 * this.results[0];
+    updateRewards(stage){
+        // Normalized aim improvement
+        const aimImprovement = Math.max(
+            -1,
+            Math.min(1, this.results[0] / turretRotationSpeed)
+        );
+
+        this.aimRewards = aimImprovement * stage.aimRewardMultiplier;
         // Projectile Result Rewards
         this.projRewards = 0;
         if (this.results[1] == 1) {
-            this.projRewards -= 2;
+            this.projRewards += stage.missReward;
         } else if (this.results[1] == 2) {
-            this.projRewards += 10;
+            this.projRewards += stage.hitReward;
         }
         this.rewards = this.aimRewards + this.projRewards;
     }
@@ -892,21 +956,21 @@ class Enemy{
         }// right
         return 1;
     }
-    getActions(kaiOutputs) {
+    getActions(kaiOutputs, actionMask) {
         return [
-            this.getStochasticAction(kaiOutputs[0]),
-            this.getStochasticAction(kaiOutputs[1]),
-            this.getStochasticAction(kaiOutputs[2]),
-            Math.random() < kaiOutputs[3] ? 1 : 0
+            actionMask[0] ? this.getStochasticAction(kaiOutputs[0]) : 0,
+            actionMask[1] ? this.getStochasticAction(kaiOutputs[1]) : 0,
+            actionMask[2] ? this.getStochasticAction(kaiOutputs[2]) : 0,
+            actionMask[3] ? (Math.random() < kaiOutputs[3] ? 1 : 0) : 0
         ]
     }
-    update(){
+    update(actionMask = [true, true, true, true]){
         let createdProjectile = null;
         this.tank.updateState()
         if (!this.tank.dead) {
             this.kai_input = this.getKAIInputs();
             this.kai.calculate(this.kai_input);
-            this.kai_actions = this.getActions(this.kai.outputs);
+            this.kai_actions = this.getActions(this.kai.outputs, actionMask);
             if (this.kai_actions[0] == 1){
                 this.tank.forwards()
             }

@@ -1,7 +1,7 @@
 export class KAITrainingDashboard {
-    constructor(trainer, framesPerGeneration){
+    constructor(trainer, trainingStages){
         this.trainer = trainer;
-        this.framesPerGeneration = framesPerGeneration;
+        this.trainingStages = trainingStages;
         this.lastStatistics = undefined;
 
         this.obj = document.createElement("div");
@@ -184,6 +184,10 @@ export class KAITrainingDashboard {
                 <span data-field="status"></span>
             </div>
 
+            <div data-field="stageName"
+                style="font-size:15px; font-weight:600; margin-bottom:12px">
+            </div>
+
             <div class="row">
                 <span>Generation <b data-field="generation">1</b></span>
                 <span><b data-field="arenas">9</b> arenas</span>
@@ -244,7 +248,7 @@ export class KAITrainingDashboard {
         });
 
         this.fields.start.addEventListener("click", () => {
-            this.trainer.startTraining();
+            this.trainer.advanceStage();
         });
 
         this.update();
@@ -282,31 +286,34 @@ export class KAITrainingDashboard {
     }
 
     update(){
-        const trainer = this.trainer;
-        const stats = trainer.trainingHistory.at(-1) ?? null;
+        const stats = this.trainer.trainingHistory.at(-1) ?? null;
 
-        const resolving = trainer.currentFrame === -1;
+        const resolving = this.trainer.currentFrame === -1;
 
-        const progress = resolving ? 1 : Math.min(
+        const progress = this.trainer.stageIndex === 0 ? 0
+        : (resolving ? 1 : Math.min(
             1,
-            trainer.currentFrame / this.framesPerGeneration
-        );
+            this.trainer.currentFrame / this.trainingStages[this.trainer.stageIndex].framesPerGeneration
+        ));
 
-        this.set("generation", trainer.generation + 1);
-        this.set("arenas", trainer.sections.length);
+        this.set("stageName", `Stage ${this.trainer.stageIndex}: ${this.trainingStages[this.trainer.stageIndex].name}`);
+        this.set("generation", this.trainer.generation + 1);
+        this.set("arenas", this.trainer.sections.length);
 
-        const ready = trainer.started || trainer.isReady();
+        const ready = this.trainer.stageIndex != 0 || this.trainer.isReady();
+        const pending = this.trainer.pendingStage != 0;
+        const finalStage = this.trainer.stageIndex === this.trainingStages.length - 1;
 
-        this.fields.start.disabled = !ready || trainer.started;
+        this.fields.start.disabled = !ready || pending || finalStage;
 
         if (!ready){
             this.set("status", "● LOADING");
             this.fields.status.style.color = "#d97706";
             this.set("start", "Loading Assets...");
-        } else if (!trainer.started){
+        } else if (this.trainer.stageIndex == 0){
             this.set("status", "● READY");
             this.fields.status.style.color = "#1f77b4";
-            this.set("start", "Start Training");
+            this.set("start", this.trainer.generation > 0 ? "Resume Training" : "Start Training");
         } else {
             this.set("status",
                 resolving ? "● RESOLVING" : "● TRAINING"
@@ -315,13 +322,19 @@ export class KAITrainingDashboard {
             this.fields.status.style.color =
                 resolving ? "#d97706" : "#22863a";
 
-            this.set("start", "Training Started");
+            if (pending){
+                this.set("start", "Advancing After Generation...");
+            } else if (finalStage){
+                this.set("start", "Final Stage");
+            } else {
+                this.set("start", "Advance Stage");
+            }
         }
 
         this.set("frame", resolving
             ? "Resolving remaining effects..."
-            : `${trainer.currentFrame.toLocaleString()} / ${
-                this.framesPerGeneration.toLocaleString()
+            : `${this.trainer.currentFrame.toLocaleString()} / ${
+                this.trainingStages[this.trainer.stageIndex].framesPerGeneration.toLocaleString()
             } frames`
         );
 
@@ -338,7 +351,7 @@ export class KAITrainingDashboard {
 
         if (stats !== null){
             this.set("resultsTitle",
-                `GENERATION ${stats.generation + 1} RESULTS`
+                `Generation ${stats.generation + 1} — ${stats.stageName}`
             );
 
             this.set("accuracy", stats.hitRate === null
@@ -358,7 +371,7 @@ export class KAITrainingDashboard {
             );
 
             this.set("targets",
-                `${stats.targetsDestroyed} / ${trainer.sections.length}`
+                `${stats.targetsDestroyed} / ${this.trainer.sections.length}`
             );
 
             this.set("hits", `${stats.hits} / ${stats.shots}`);
@@ -371,8 +384,19 @@ export class KAITrainingDashboard {
         this.updateCharts();
     }
 
+    getChartHistory(){
+        const history = this.trainer.trainingHistory;
+        const latest = history.at(-1);
+
+        if (!latest) return [];
+
+        return history.filter(stats =>
+            stats.stageIndex === latest.stageIndex
+        ).slice(-120);
+    }
+
     updateCharts(){
-        const history = this.trainer.trainingHistory.slice(-120);
+        const history = this.getChartHistory();
 
         this.drawChart(
             this.fields.accuracyChart,
@@ -445,7 +469,7 @@ export class KAITrainingDashboard {
         }
 
         // Vertical grid lines and generation ticks
-        const history = this.trainer.trainingHistory.slice(-120);
+        const history = this.getChartHistory();
 
         const indices = [...new Set(
             Array.from({length: 5}, (_, i) =>
