@@ -21,7 +21,9 @@ const trainingStages = [
         framesPerGeneration: 0,
         aimRewardMultiplier: 0,
         hitReward: 0,
-        missReward: 0
+        missReward: 0,
+        alignmentReward: 0.5,
+        alignmentTolerance: 5 * Math.PI / 180,
     },
     {
         name: "Turret Aiming",
@@ -768,6 +770,9 @@ class KAIActionExperience{
         );
 
         this.aimRewards = aimImprovement * stage.aimRewardMultiplier;
+        if (this.aimError <= stage.alignmentTolerance && this.action[2] === 0){
+            this.aimRewards += stage.alignmentReward;
+        }
         // Projectile Result Rewards
         this.projRewards = 0;
         if (this.results[1] == 1) {

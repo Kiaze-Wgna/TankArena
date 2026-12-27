@@ -286,7 +286,11 @@ export class KAITrainingDashboard {
     }
 
     update(){
-        const stats = this.trainer.trainingHistory.at(-1) ?? null;
+        const latest = this.trainer.trainingHistory.at(-1);
+
+        const stats = latest?.stageIndex === this.trainer.stageIndex
+            ? latest
+            : null;
 
         const resolving = this.trainer.currentFrame === -1;
 
@@ -343,11 +347,12 @@ export class KAITrainingDashboard {
         this.fields.progressBar.style.width = `${progress * 100}%`;
 
         // Only update historical statistics when a generation finishes.
-        if (this.lastStatistics === stats){
+        if (this.lastStatistics === stats && this.lastStageIndex === this.trainer.stageIndex){
             return;
         }
 
         this.lastStatistics = stats;
+        this.lastStageIndex = this.trainer.stageIndex;
 
         if (stats !== null){
             this.set("resultsTitle",
@@ -379,20 +384,28 @@ export class KAITrainingDashboard {
             this.set("experiences",
                 stats.experiences.toLocaleString()
             );
+        } else {
+            this.set("resultsTitle", "Waiting for data...");
+
+            for (const field of [
+                "accuracy",
+                "aimError",
+                "reward",
+                "targets",
+                "hits",
+                "experiences"
+            ]){
+                this.set(field, "—");
+            }
         }
 
         this.updateCharts();
     }
 
     getChartHistory(){
-        const history = this.trainer.trainingHistory;
-        const latest = history.at(-1);
-
-        if (!latest) return [];
-
-        return history.filter(stats =>
-            stats.stageIndex === latest.stageIndex
-        ).slice(-120);
+        return this.trainer.trainingHistory.filter(stats =>
+            stats.stageIndex === this.trainer.stageIndex
+        );
     }
 
     updateCharts(){
