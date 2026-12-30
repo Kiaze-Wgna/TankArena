@@ -59,6 +59,7 @@ export class KAITrainingDashboard {
 
                 #kai-dashboard .progress {
                     height: 5px;
+                    flex-shrink: 0;
                     background: #dddddd;
                     margin: 8px 0;
                 }
@@ -119,6 +120,16 @@ export class KAITrainingDashboard {
                     inset: 0;
                     width: 100%;
                     height: 100%;
+                }
+                
+                #kai-dashboard .load-controls {
+                    display: flex;
+                    gap: 8px;
+                    margin-top: 10px;
+                }
+
+                #kai-dashboard [data-field="loadMessage"] {
+                    margin-top: 5px;
                 }
                 
                 #kai-dashboard .export-controls {
@@ -202,6 +213,20 @@ export class KAITrainingDashboard {
                 <span data-field="progress"></span>
             </div>
 
+            <div class="load-controls" data-field="loadControls">
+                <button data-field="loadModel">Load Model</button>
+                <button data-field="loadAutosave">Load Autosave</button>
+            </div>
+
+            <input
+                type="file"
+                accept=".json"
+                data-field="modelFile"
+                hidden
+            >
+
+            <div class="label" data-field="loadMessage"></div>
+
             <button class="start-button" data-field="start">
                 Start Training
             </button>
@@ -239,6 +264,37 @@ export class KAITrainingDashboard {
         for (const element of this.obj.querySelectorAll("[data-field]")){
             this.fields[element.dataset.field] = element;
         }
+
+        this.fields.loadModel.addEventListener("click", () => {
+            this.fields.modelFile.click();
+        });
+
+        this.fields.modelFile.addEventListener("change", async () => {
+            const file = this.fields.modelFile.files[0];
+
+            if (!file) return;
+
+            try {
+                const checkpoint = JSON.parse(await file.text());
+
+                this.trainer.loadCheckpoint(checkpoint);
+                this.showLoadedCheckpoint();
+
+            } catch (error){
+                this.set("loadMessage", error.message);
+            }
+
+            this.fields.modelFile.value = "";
+        });
+
+        this.fields.loadAutosave.addEventListener("click", () => {
+            try {
+                this.trainer.loadAutosave();
+                this.showLoadedCheckpoint();
+            } catch (error){
+                this.set("loadMessage", error.message);
+            }
+        });
         
         this.fields.exportModel.addEventListener("click", () => {
             this.exportModel();
@@ -286,7 +342,24 @@ export class KAITrainingDashboard {
         this.fields[name].textContent = value;
     }
 
+    showLoadedCheckpoint(){
+        const stage =
+            this.trainingStages[this.trainer.resumeStageIndex];
+
+        this.set(
+            "loadMessage",
+            `Loaded Generation ${this.trainer.generation} — ${stage.name}`
+        );
+
+        this.update();
+    }
+
     update(){
+        const waiting = this.trainer.stageIndex === 0;
+
+        this.fields.loadControls.style.display = waiting ? "flex" : "none";
+        this.fields.loadMessage.style.display = waiting ? "block" : "none";
+
         const latest = this.trainer.trainingHistory.at(-1);
 
         const stats = latest?.stageIndex === this.trainer.stageIndex
@@ -371,8 +444,8 @@ export class KAITrainingDashboard {
             );
 
             this.set("alignmentRate",
-                Number.isFinite(stats.finalAlignmentRate)
-                    ? `${(stats.finalAlignmentRate * 100).toFixed(1)}%`
+                Number.isFinite(stats.finalAlignmentRate10)
+                    ? `${(stats.finalAlignmentRate10 * 100).toFixed(1)}%`
                     : "N/A"
             );
 
@@ -432,7 +505,7 @@ export class KAITrainingDashboard {
             this.fields.accuracyChart,
             history.map(s => {
                 const rate = aimingStage
-                    ? s.finalAlignmentRate
+                    ? s.finalAlignmentRate10
                     : s.hitRate;
 
                 return Number.isFinite(rate) ? rate * 100 : null;
@@ -629,7 +702,9 @@ export class KAITrainingDashboard {
 
         if (history.length === 0) return;
 
-        const columns = Object.keys(history[0]);
+        const columns = [
+            ...new Set(history.flatMap(stats => Object.keys(stats)))
+        ];
 
         const rows = history.map(stats =>
             columns.map(column => stats[column] ?? "").join(",")

@@ -9,7 +9,6 @@ import {OrbitControls} from "jsm/controls/OrbitControls.js"
 //control panel
 const locked = false;
 const kaiTesting = true;
-const resumeTraining = false;
 const aimReturnGamma = 0.95;
 const projectileReturnGamma = 0.99;
 const sectionPerGeneration = 9;
@@ -35,10 +34,14 @@ const trainingStages = [
         alignmentTolerance: 5 * Math.PI / 180,
     },
     {
-        name: "Aiming and Shooting",
+        name: "Target Practice",
         actionMask: [false, false, true, true],
         framesPerGeneration: 1800,
+
         aimRewardMultiplier: 1,
+        alignmentReward: 0.5,
+        alignmentTolerance: 5 * Math.PI / 180,
+
         hitReward: 10,
         missReward: -2
     },
@@ -412,9 +415,6 @@ class KAITrainer{
         this.rewardSums = Array(this.baselineBins).fill(0);
         this.rewardCounts = Array(this.baselineBins).fill(0);
         this.policyTemperature = 1;
-        if (resumeTraining) {
-            this.loadCheckpoint();
-        }
         this.createSections(sectionPerGeneration);
         this.initializeTraining();
         this.dashboard = new KAITrainingDashboard(this, trainingStages);
@@ -509,21 +509,43 @@ class KAITrainer{
             this.pendingStage = nextStage;
         }
     }
-    loadCheckpoint(){
-        const stored = localStorage.getItem(checkpointKey);
-
-        if (stored === null){
-            return false;
+    loadCheckpoint(checkpoint){
+        if (this.stageIndex !== 0){
+            throw new Error("Cannot load during training.");
         }
 
-        const checkpoint = JSON.parse(stored);
+        if (
+            !Array.isArray(checkpoint.model) ||
+            !Array.isArray(checkpoint.trainingHistory) ||
+            !Number.isInteger(checkpoint.generation) ||
+            checkpoint.generation < 0 ||
+            !Number.isInteger(checkpoint.stageIndex) ||
+            checkpoint.stageIndex < 1 ||
+            checkpoint.stageIndex >= trainingStages.length
+        ){
+            throw new Error("Invalid checkpoint.");
+        }
 
-        this.kai.initiateModel(checkpoint.model);
-        this.resumeStageIndex = checkpoint.stageIndex || 1;
+        const loadedModel = new KAI();
+        loadedModel.initiateModel(checkpoint.model);
+
+        this.kai = loadedModel;
+        this.resumeStageIndex = checkpoint.stageIndex;
         this.generation = checkpoint.generation;
         this.trainingHistory = checkpoint.trainingHistory;
 
-        return true;
+        this.rewardBaselines.fill(0);
+        this.rewardSums.fill(0);
+        this.rewardCounts.fill(0);
+    }
+    loadAutosave(){
+        const stored = localStorage.getItem(checkpointKey);
+
+        if (stored === null){
+            throw new Error("No autosave found.");
+        }
+
+        this.loadCheckpoint(JSON.parse(stored));
     }
     getCheckpoint(){
         return {
@@ -588,13 +610,49 @@ class KAITrainer{
 
         return reward / (1 - p);
     }
-    getPolicyGradients(outputs, actions, reward){
+    getPolicyGradients(outputs, experience, shootingScale){
+        const stage = trainingStages[this.stageIndex];
+        const actions = experience.action;
+        const aimAdvantage = this.applyRewardsBaseline(experience)
+
+        const rewardScale = Math.max(
+            1,
+            Math.abs(stage.hitReward),
+            Math.abs(stage.missReward)
+        );
+
+        const projectileReward =
+            experience.projectileReturn / rewardScale;
+
+        const directionalReward =
+            aimAdvantage + projectileReward;
+
+        const canShoot =
+            stage.actionMask[3] && experience.state[8] >= 1;
+
         return [
-            trainingStages[this.stageIndex].actionMask[0] ? this.getDirectionalGradient(outputs[0], actions[0], reward) : 0,
-            trainingStages[this.stageIndex].actionMask[1] ? this.getDirectionalGradient(outputs[1], actions[1], reward) : 0,
-            trainingStages[this.stageIndex].actionMask[2] ? this.getDirectionalGradient(outputs[2], actions[2], reward) : 0,
-            trainingStages[this.stageIndex].actionMask[3] ? this.getShootingGradient(outputs[3], actions[3], reward) : 0,
-        ]
+            stage.actionMask[0]
+                ? this.getDirectionalGradient(
+                    outputs[0], actions[0], directionalReward
+                ) : 0,
+
+            stage.actionMask[1]
+                ? this.getDirectionalGradient(
+                    outputs[1], actions[1], directionalReward
+                ) : 0,
+
+            stage.actionMask[2]
+                ? this.getDirectionalGradient(
+                    outputs[2], actions[2], directionalReward
+                ) : 0,
+
+            canShoot
+                ? this.getShootingGradient(
+                    outputs[3],
+                    actions[3],
+                    projectileReward * shootingScale
+                ) : 0
+        ];
     }
     applyRewardsBaseline(experience){
         const normalized = (experience.state[7] + 1) / 2;
@@ -607,10 +665,10 @@ class KAITrainer{
             )
         );
 
-        this.rewardSums[index] += experience.rewards;
+        this.rewardSums[index] += experience.aimReturn;
         this.rewardCounts[index]++;
 
-        return experience.rewards - this.rewardBaselines[index];
+        return experience.aimReturn - this.rewardBaselines[index];
     }
     updateBaseline(){
         for (let i = 0; i < this.baselineBins; i++){
@@ -630,6 +688,7 @@ class KAITrainer{
         let totalAimError = 0;
         let targetsDestroyed = 0;
         let alignedTanks = 0;
+        let looselyAlignedTanks = 0;
         let evaluatedTanks = 0;
 
         for (const section of this.sections){
@@ -644,6 +703,10 @@ class KAITrainer{
 
                 if (lastExperience.aimError <= 5 * Math.PI / 180){
                     alignedTanks++;
+                }
+
+                if (lastExperience.aimError <= 10 * Math.PI / 180){
+                    looselyAlignedTanks++;
                 }
             }
 
@@ -681,6 +744,7 @@ class KAITrainer{
                 totalReward / experienceCount : null,
             totalReward: totalReward,
             finalAlignmentRate: evaluatedTanks > 0 ? alignedTanks / evaluatedTanks : null,
+            finalAlignmentRate10: evaluatedTanks > 0 ? looselyAlignedTanks / evaluatedTanks : null,
         };
     }
     trainNewModel(){
@@ -690,18 +754,30 @@ class KAITrainer{
         const statistics = this.getTrainingStatistics();
         this.trainingHistory.push(statistics);
         console.table([statistics]);
+        let experienceCount = 0;
+        let shootingDecisions = 0;
+
+        for (const section of this.sections){
+            for (const experience of section.experiences){
+                experienceCount++;
+
+                if (experience.state[8] >= 1){
+                    shootingDecisions++;
+                }
+            }
+        }
+
+        const shootingScale = shootingDecisions > 0
+            ? experienceCount / shootingDecisions
+            : 0;
         for (const section of this.sections) {
             for (const experience of section.experiences) {
                 this.kai.calculate(experience.state);
 
-                let rewards = experience.rewards;
-                if (this.stageIndex == 1) {
-                    rewards = this.applyRewardsBaseline(experience);
-                }
                 const gradients = this.getPolicyGradients(
                     this.kai.outputs,
-                    experience.action,
-                    rewards
+                    experience,
+                    shootingScale
                 );
 
                 this.kai.distributeError(gradients);
@@ -779,6 +855,8 @@ class KAISectionTrainer{
         for (let i = this.experiences.length - 1 ; i >= 0; i--) {
             aimReturn = this.experiences[i].aimRewards + aimReturnGamma * aimReturn;
             projectileReturn = this.experiences[i].projRewards + projectileReturnGamma * projectileReturn;
+            this.experiences[i].aimReturn = aimReturn;
+            this.experiences[i].projectileReturn = projectileReturn;
             this.experiences[i].rewards = aimReturn + projectileReturn;
         }
     }
@@ -1054,7 +1132,7 @@ class Enemy{
             actionMask[0] ? this.getStochasticAction(kaiOutputs[0]) : 0,
             actionMask[1] ? this.getStochasticAction(kaiOutputs[1]) : 0,
             actionMask[2] ? this.getStochasticAction(kaiOutputs[2]) : 0,
-            actionMask[3] ? (Math.random() < kaiOutputs[3] ? 1 : 0) : 0
+            (actionMask[3] && this.tank.armed) ? (Math.random() < kaiOutputs[3] ? 1 : 0) : 0
         ]
     }
     update(actionMask = [true, true, true, true]){
