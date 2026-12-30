@@ -34,7 +34,7 @@ const errorThreshold = 0.01;
 const maxGeneration = 1000;
 const size_per_generation = 5;
 const batchSize = 20;
-const learningRate = 0.01;
+const learningRate = 0.05;
 const momentum = 0.0;
 
 function randomUniform(a, b) {

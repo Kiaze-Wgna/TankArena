@@ -10,7 +10,8 @@ import {OrbitControls} from "jsm/controls/OrbitControls.js"
 const locked = false;
 const kaiTesting = true;
 const resumeTraining = false;
-const trainingReturnGamma = 0.99;
+const aimReturnGamma = 0.95;
+const projectileReturnGamma = 0.99;
 const sectionPerGeneration = 9;
 const sectionSeparationDistance = 500;
 const checkpointKey = "KAI-TA-checkpoint";
@@ -22,8 +23,6 @@ const trainingStages = [
         aimRewardMultiplier: 0,
         hitReward: 0,
         missReward: 0,
-        alignmentReward: 0.5,
-        alignmentTolerance: 5 * Math.PI / 180,
     },
     {
         name: "Turret Aiming",
@@ -31,7 +30,9 @@ const trainingStages = [
         framesPerGeneration: 600,
         aimRewardMultiplier: 1,
         hitReward: 0,
-        missReward: 0
+        missReward: 0,
+        alignmentReward: 0.5,
+        alignmentTolerance: 5 * Math.PI / 180,
     },
     {
         name: "Aiming and Shooting",
@@ -101,6 +102,40 @@ function fadeOut(sound, duration = 0.7) {
         gain.cancelScheduledValues(now);
         gain.setValueAtTime(1.0, sound.context.currentTime);
     }, duration * 500);
+}
+
+function getDirectionalPolicy(x, temperature = 1){
+    const k = Math.log(90);
+
+    const neutral = 0.9 - 0.81 * x ** 2;
+    const remaining = 1 - neutral;
+    const sigmoid = 1 / (1 + Math.exp(-k * x));
+
+    const probabilities = [remaining * (1 - sigmoid), neutral, remaining * sigmoid];
+    
+    const dNeutral = -1.62 * x;
+    const dRemaining = 1.62 * x;
+    const dSigmoid = k * sigmoid * (1 - sigmoid);
+
+    const derivatives = [
+        dRemaining * (1 - sigmoid) - remaining * dSigmoid,
+        dNeutral,
+        dRemaining * sigmoid + remaining * dSigmoid
+    ];
+
+    const scaled = probabilities.map(p => p ** (1 / temperature));
+
+    const total = scaled.reduce((a, b) => a + b, 0);
+    const adjusted = scaled.map(p => p / total);
+
+    const logDerivatives = derivatives.map((d, i) => d / probabilities[i]);
+
+    const averageDerivative = adjusted.reduce((sum, p, i) => sum + p * logDerivatives[i],0);
+
+    return {
+        probabilities: adjusted,
+        logDerivatives: logDerivatives.map(d => (d - averageDerivative) / temperature)
+    };
 }
 
 //classes
@@ -372,6 +407,11 @@ class KAITrainer{
         this.stageIndex = 0;
         this.pendingStage = 0;
         this.resumeStageIndex = 1;
+        this.baselineBins = 36;
+        this.rewardBaselines = Array(this.baselineBins).fill(0);
+        this.rewardSums = Array(this.baselineBins).fill(0);
+        this.rewardCounts = Array(this.baselineBins).fill(0);
+        this.policyTemperature = 1;
         if (resumeTraining) {
             this.loadCheckpoint();
         }
@@ -421,8 +461,27 @@ class KAITrainer{
         }
     }
     initializeTraining(){
+        this.policyTemperature = 1;
+
+        if (this.stageIndex === 1){
+            const recent = this.trainingHistory.filter(s => s.stageIndex === 1).slice(-10);
+            if (recent.length === 10){
+                const alignmentRate = recent.reduce(
+                    (sum, s) => sum + s.finalAlignmentRate,
+                    0
+                ) / recent.length;
+
+                if (alignmentRate >= 0.95){
+                    this.policyTemperature = 0.6;
+                } else if (alignmentRate >= 0.8){
+                    this.policyTemperature = 0.8;
+                }
+            }
+        }
+
         for (const section of this.sections) {
             section.initializeTraining(this.kai);
+            section.kaiTank.policyTemperature = this.policyTemperature;
         }
         this.currentFrame = 0;
     }
@@ -517,38 +576,7 @@ class KAITrainer{
         this.dashboard.update();
     }
     getDirectionalGradient(output, action, reward){
-        const x = output;
-        const k = Math.log(90);
-
-        // Probabilities
-        const neutral = 0.9 - 0.81 * x ** 2;
-        const remaining = 1 - neutral;
-        const sigmoid = 1 / (1 + Math.exp(-k * x));
-
-        const left = remaining * (1 - sigmoid);
-        const right = remaining * sigmoid;
-
-        // Derivatives
-        const dNeutral = -1.62 * x;
-        const dRemaining = 1.62 * x;
-        const dSigmoid = k * sigmoid * (1 - sigmoid);
-
-        const dLeft =
-            dRemaining * (1 - sigmoid) -
-            remaining * dSigmoid;
-
-        const dRight =
-            dRemaining * sigmoid +
-            remaining * dSigmoid;
-
-        // Policy gradient
-        if (action === -1){
-            return -reward * dLeft / left;
-        } else if (action === 0){
-            return -reward * dNeutral / neutral;
-        } else if (action === 1){
-            return -reward * dRight / right;
-        }
+        return -reward * getDirectionalPolicy(output, this.policyTemperature).logDerivatives[action + 1];
     }
     getShootingGradient(output, action, reward){
         const epsilon = 1e-7;
@@ -568,6 +596,32 @@ class KAITrainer{
             trainingStages[this.stageIndex].actionMask[3] ? this.getShootingGradient(outputs[3], actions[3], reward) : 0,
         ]
     }
+    applyRewardsBaseline(experience){
+        const normalized = (experience.state[7] + 1) / 2;
+
+        const index =  Math.max(
+            0,
+            Math.min(
+                this.baselineBins - 1,
+                Math.floor(normalized * this.baselineBins)
+            )
+        );
+
+        this.rewardSums[index] += experience.rewards;
+        this.rewardCounts[index]++;
+
+        return experience.rewards - this.rewardBaselines[index];
+    }
+    updateBaseline(){
+        for (let i = 0; i < this.baselineBins; i++){
+            if (this.rewardCounts[i] > 0){
+                this.rewardBaselines[i] = this.rewardSums[i] / this.rewardCounts[i];
+            }
+        }
+
+        this.rewardSums.fill(0);
+        this.rewardCounts.fill(0);
+    }
     getTrainingStatistics(){
         let experienceCount = 0;
         let hits = 0;
@@ -575,10 +629,22 @@ class KAITrainer{
         let totalReward = 0;
         let totalAimError = 0;
         let targetsDestroyed = 0;
+        let alignedTanks = 0;
+        let evaluatedTanks = 0;
 
         for (const section of this.sections){
             if (section.target.tank.dead){
                 targetsDestroyed++;
+            }
+
+            const lastExperience = section.experiences.at(-1);
+
+            if (lastExperience){
+                evaluatedTanks++;
+
+                if (lastExperience.aimError <= 5 * Math.PI / 180){
+                    alignedTanks++;
+                }
             }
 
             for (const experience of section.experiences){
@@ -613,7 +679,8 @@ class KAITrainer{
                 totalAimError / experienceCount * 180 / Math.PI : null,
             averageReward: experienceCount > 0 ?
                 totalReward / experienceCount : null,
-            totalReward: totalReward
+            totalReward: totalReward,
+            finalAlignmentRate: evaluatedTanks > 0 ? alignedTanks / evaluatedTanks : null,
         };
     }
     trainNewModel(){
@@ -627,16 +694,21 @@ class KAITrainer{
             for (const experience of section.experiences) {
                 this.kai.calculate(experience.state);
 
+                let rewards = experience.rewards;
+                if (this.stageIndex == 1) {
+                    rewards = this.applyRewardsBaseline(experience);
+                }
                 const gradients = this.getPolicyGradients(
                     this.kai.outputs,
                     experience.action,
-                    experience.rewards
+                    rewards
                 );
 
                 this.kai.distributeError(gradients);
             }
         }
         this.kai.updateWB();
+        this.updateBaseline();
         this.generation++
     }
 }
@@ -701,11 +773,13 @@ class KAISectionTrainer{
         }
     }
     updateRewardsReturn() {
-        let discountedReturn = 0;
+        let aimReturn = 0;
+        let projectileReturn = 0;
 
         for (let i = this.experiences.length - 1 ; i >= 0; i--) {
-            discountedReturn = this.experiences[i].projRewards + trainingReturnGamma * discountedReturn;
-            this.experiences[i].rewards = this.experiences[i].aimRewards + discountedReturn;
+            aimReturn = this.experiences[i].aimRewards + aimReturnGamma * aimReturn;
+            projectileReturn = this.experiences[i].projRewards + projectileReturnGamma * projectileReturn;
+            this.experiences[i].rewards = aimReturn + projectileReturn;
         }
     }
     calculateRewards(stage){
@@ -950,13 +1024,7 @@ class Enemy{
         ];
     }
     getStochasticProbabilities(x){
-        const neutral = 0.9 - 0.81 * x ** 2;
-        const remaining = 1 - neutral;
-
-        const right = remaining / (1 + Math.exp(-Math.log(90) * x));
-        const left = remaining - right;
-
-        return [left, neutral, right];
+        return getDirectionalPolicy(x, this.policyTemperature ?? 1).probabilities;
     }
     getStochasticAction(x){
         const stochasticProbability = this.getStochasticProbabilities(x);

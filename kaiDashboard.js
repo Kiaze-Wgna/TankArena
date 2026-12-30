@@ -213,6 +213,7 @@ export class KAITrainingDashboard {
 
                 ${this.metric("Shot accuracy", "accuracy")}
                 ${this.metric("Mean aim error", "aimError")}
+                ${this.metric("Final alignment rate", "alignmentRate")}
                 ${this.metric("Total reward", "reward")}
                 ${this.metric("Targets destroyed", "targets")}
                 ${this.metric("Hits / shots", "hits")}
@@ -369,6 +370,12 @@ export class KAITrainingDashboard {
                 : `${stats.averageAimError.toFixed(1)}°`
             );
 
+            this.set("alignmentRate",
+                Number.isFinite(stats.finalAlignmentRate)
+                    ? `${(stats.finalAlignmentRate * 100).toFixed(1)}%`
+                    : "N/A"
+            );
+
             this.set("reward",
                 `${stats.totalReward >= 0 ? "+" : ""}${
                     stats.totalReward.toFixed(2)
@@ -390,6 +397,7 @@ export class KAITrainingDashboard {
             for (const field of [
                 "accuracy",
                 "aimError",
+                "alignmentRate",
                 "reward",
                 "targets",
                 "hits",
@@ -411,9 +419,24 @@ export class KAITrainingDashboard {
     updateCharts(){
         const history = this.getChartHistory();
 
+        const aimingStage = this.trainer.stageIndex === 1;
+
+        this.fields.accuracyChart
+            .closest(".chart")
+            .querySelector(".chart-title")
+            .textContent = aimingStage
+                ? "Final Alignment Rate (%)"
+                : "Shot Accuracy (%)";
+
         this.drawChart(
             this.fields.accuracyChart,
-            history.map(s => s.hitRate === null ? null : s.hitRate * 100),
+            history.map(s => {
+                const rate = aimingStage
+                    ? s.finalAlignmentRate
+                    : s.hitRate;
+
+                return Number.isFinite(rate) ? rate * 100 : null;
+            }),
             "#1f77b4",
             0, 100, "%"
         );
