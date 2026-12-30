@@ -725,8 +725,8 @@ class KAISectionTrainer{
         this.target.setTarget(this.kaiTank.tank);
     }
     initializeTraining(kai){
-        this.target.tank.reset();
-        this.kaiTank.tank.reset();
+        this.target.reset();
+        this.kaiTank.reset();
         this.kaiTank.kai = kai;
         this.experiences = [];
         this.aimError = this.getAimError();
@@ -867,6 +867,7 @@ class ScriptedEnemy{
         this.tank=new Tank(this.game,this.game.terrain,physicsSettings,startPosition,showHitbox);
         this.controls = [false,false,false,false,false,false,false];
     }
+    reset(){this.tank.reset();}
     setTarget(target){
         this.target=target;
     }
@@ -930,6 +931,18 @@ class Enemy{
         );
 
         this.tank.updateProjection();
+    }
+    reset(){
+        const targetX = this.target.obj.position.x / this.game.pixelPerMeter;
+        const targetZ = this.target.obj.position.z / this.game.pixelPerMeter;
+
+        const startPosition = [
+            targetX + randnum(-enemyspawnrange, enemyspawnrange),
+            targetZ + randnum(-enemyspawnrange, enemyspawnrange)
+        ];
+
+        this.tank.reset(startPosition)
+        this.tank.turretPivot.rotation.y = randnum(-Math.PI, Math.PI);
     }
     updateGunElevation(){
         const targetPosition = new THREE.Vector3();
@@ -1245,16 +1258,21 @@ class Tank{
         this.rotation=0
 
         this.startPosition=startPosition;
-        this.obj.position.x=startPosition[0] * this.game.pixelPerMeter;
-        this.obj.position.y=0;
-        this.obj.position.z=startPosition[1] * this.game.pixelPerMeter;
+        this.setPosition(startPosition);
         this.yawQuat = new THREE.Quaternion();
         this.tiltQuat = new THREE.Quaternion();
         this.finalQuat = this.yawQuat.clone().multiply(this.tiltQuat);
 
         this.updateState()
     }
-    reset() {
+    setPosition(position) {
+        this.obj.position.set(
+            position[0] * this.pixelPerMeter,
+            0,
+            position[1] * this.pixelPerMeter
+        );
+    }
+    reset(position = this.startPosition) {
         // Health
         this.hp = tankStartingHealth;
         this.dead = false;
@@ -1280,11 +1298,7 @@ class Tank{
         this.rotation = 0;
 
         // Position and orientation
-        this.obj.position.set(
-            this.startPosition[0] * this.pixelPerMeter,
-            0,
-            this.startPosition[1] * this.pixelPerMeter
-        );
+        this.setPosition(position)
 
         this.yawQuat.identity();
         this.tiltQuat.identity();
