@@ -1492,7 +1492,7 @@ class Tank{
     updateState(){
         if (this.dead) {
             if (this.explosion == null) {
-                this.explosion = new Explosion(this.game, this.game.scene, this.obj.position, true);
+                this.explosion = new Explosion(this.game, this.game.scene, this.obj.position, !kaiTesting);
             } else {
                 this.explosion.update();
             }
