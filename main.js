@@ -17,7 +17,6 @@ const checkpointKey = "KAI-TA-checkpoint";
 const trainingStages = [
     {
         name: "Waiting to Start",
-        learningRate: 0.05,
         actionMask: [false, false, false, false],
         framesPerGeneration: 0,
         aimRewardMultiplier: 0,
@@ -26,7 +25,7 @@ const trainingStages = [
     },
     {
         name: "Turret Aiming",
-        learningRate: 0.005,
+        learningRate: 0.05,
         actionMask: [false, false, true, false],
         framesPerGeneration: 600,
         aimRewardMultiplier: 1,
@@ -37,6 +36,7 @@ const trainingStages = [
     },
     {
         name: "Target Practice",
+        learningRate: 0.005,
         actionMask: [false, false, true, true],
         framesPerGeneration: 1800,
 
@@ -48,10 +48,18 @@ const trainingStages = [
         missReward: -2
     },
     {
-        name: "Maneuvering",
-        actionMask: [true, true, true, true],
+        name: "Moving Target Practice",
+        learningRate: 0.005,
+        actionMask: [false, false, true, true],
         framesPerGeneration: 1800,
+
+        targetBehavior: "circle",
+        inactiveInputs: [2, 3],
+
         aimRewardMultiplier: 1,
+        alignmentReward: 0.5,
+        alignmentTolerance: 5 * Math.PI / 180,
+
         hitReward: 10,
         missReward: -2
     }
@@ -511,6 +519,14 @@ class KAITrainer{
             sectionPerGeneration--;
         }
     }
+    initializeInactiveInputs(){
+        for (const index of trainingStages[this.stageIndex].inactiveInputs ?? []){
+            for (const neuron of this.kai.model[0]){
+                neuron.weight[index] = 0;
+                neuron.weightVelocity[index] = 0;
+            }
+        }
+    }
     initializeTraining(){
         if (trainingStages[this.stageIndex].learningRate !== undefined){
             this.kai.learningRate = trainingStages[this.stageIndex].learningRate;
@@ -535,7 +551,7 @@ class KAITrainer{
         }
 
         for (const section of this.sections) {
-            section.initializeTraining(this.kai);
+            section.initializeTraining(this.kai, trainingStages[this.stageIndex].targetBehavior ?? "stationary");
             section.kaiTank.policyTemperature = this.policyTemperature;
         }
         this.currentFrame = 0;
@@ -636,6 +652,7 @@ class KAITrainer{
                 if (this.pendingStage != 0){
                     this.stageIndex = this.pendingStage;
                     this.pendingStage = 0;
+                    this.initializeInactiveInputs();
                 }
                 this.saveCheckpoint();
                 this.initializeTraining();
@@ -831,8 +848,8 @@ class KAISectionTrainer{
         this.kaiTank.setTarget(this.target.tank);
         this.target.setTarget(this.kaiTank.tank);
     }
-    initializeTraining(kai){
-        this.target.reset();
+    initializeTraining(kai, targetBehavior = "stationary"){
+        this.target.reset(targetBehavior);
         this.kaiTank.reset();
         this.kaiTank.kai = kai;
         this.experiences = [];
@@ -982,13 +999,44 @@ class ScriptedEnemy{
         this.tank=new Tank(this.game,this.game.terrain,physicsSettings,startPosition,showHitbox);
         this.controls = [false,false,false,false,false,false,false];
     }
-    reset(){this.tank.reset();}
+    reset(behavior = "stationary"){
+        this.tank.reset();
+        this.behavior = behavior;
+
+        if (behavior === "circle"){
+            this.turnDirection =
+                Math.random() < 0.5 ? -1 : 1;
+
+            const angle = randnum(-Math.PI, Math.PI);
+
+            this.tank.rotation = angle;
+
+            this.tank.yawQuat.setFromAxisAngle(
+                new THREE.Vector3(0, 1, 0),
+                angle
+            );
+
+            this.tank.finalQuat.copy(this.tank.yawQuat);
+            this.tank.updateProjection();
+        }
+    }
     setTarget(target){
         this.target=target;
     }
     getScriptedControls(){
-        // Scripted Controls to be added
-        return [false,false,false,false,false,false,false];
+        if (this.behavior === "circle"){
+            return [
+                true,
+                false,
+                this.turnDirection === 1,
+                this.turnDirection === -1,
+                false,
+                false,
+                false
+            ];
+        }
+
+        return [false, false, false, false, false, false, false];
     }
     update(){
         this.tank.updateState()
