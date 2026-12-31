@@ -239,6 +239,7 @@ export class KAITrainingDashboard {
                 ${this.metric("Shot accuracy", "accuracy")}
                 ${this.metric("Mean aim error", "aimError")}
                 ${this.metric("Final alignment rate", "alignmentRate")}
+                ${this.metric("Pursuit success", "pursuit")}
                 ${this.metric("Total reward", "reward")}
                 ${this.metric("Targets destroyed", "targets")}
                 ${this.metric("Hits / shots", "hits")}
@@ -449,6 +450,11 @@ export class KAITrainingDashboard {
                     : "N/A"
             );
 
+            this.set("pursuit", Number.isFinite(stats.pursuitSuccessRate)
+                ? `${stats.pursuitSuccesses}/${stats.pursuitAttempts} (${(stats.pursuitSuccessRate * 100).toFixed(1)}%)`
+                : "N/A"
+            );
+
             this.set("reward",
                 `${stats.totalReward >= 0 ? "+" : ""}${
                     stats.totalReward.toFixed(2)
@@ -471,6 +477,7 @@ export class KAITrainingDashboard {
                 "accuracy",
                 "aimError",
                 "alignmentRate",
+                "pursuit",
                 "reward",
                 "targets",
                 "hits",
