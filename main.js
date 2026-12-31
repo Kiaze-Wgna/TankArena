@@ -399,6 +399,48 @@ class Projectile{
 //////////////////////////////////////////////////////////////////////////////////////////////////
 //                                      Training Materials                                      //
 //////////////////////////////////////////////////////////////////////////////////////////////////
+class RewardBaseline {
+    constructor(bins, stateFunction){
+        this.bins = bins;
+        this.stateFunction = stateFunction;
+        this.reset();
+    }
+
+    reset(){
+        this.baselines = Array(this.bins).fill(0);
+        this.sums = Array(this.bins).fill(0);
+        this.counts = Array(this.bins).fill(0);
+    }
+
+    apply(state, reward){
+        const normalized = this.stateFunction(state);
+
+        const index = Math.max(
+            0,
+            Math.min(
+                this.bins - 1,
+                Math.floor(normalized * this.bins)
+            )
+        );
+
+        this.sums[index] += reward;
+        this.counts[index]++;
+
+        return reward - this.baselines[index];
+    }
+
+    update(){
+        for (let i = 0; i < this.bins; i++){
+            if (this.counts[i] > 0){
+                this.baselines[i] =
+                    this.sums[i] / this.counts[i];
+            }
+        }
+
+        this.sums.fill(0);
+        this.counts.fill(0);
+    }
+}
 class KAITrainer{
     constructor(game){
         this.game = game;
@@ -410,10 +452,17 @@ class KAITrainer{
         this.stageIndex = 0;
         this.pendingStage = 0;
         this.resumeStageIndex = 1;
-        this.baselineBins = 36;
-        this.rewardBaselines = Array(this.baselineBins).fill(0);
-        this.rewardSums = Array(this.baselineBins).fill(0);
-        this.rewardCounts = Array(this.baselineBins).fill(0);
+        this.rewardBaselines = {
+            aim: new RewardBaseline(
+                36,
+                state => (state[7] + 1) / 2
+            ),
+
+            shooting: new RewardBaseline(
+                36,
+                state => Math.abs(state[7])
+            )
+        };
         this.policyTemperature = 1;
         this.createSections(sectionPerGeneration);
         this.initializeTraining();
@@ -534,9 +583,9 @@ class KAITrainer{
         this.generation = checkpoint.generation;
         this.trainingHistory = checkpoint.trainingHistory;
 
-        this.rewardBaselines.fill(0);
-        this.rewardSums.fill(0);
-        this.rewardCounts.fill(0);
+        for (const baseline of Object.values(this.rewardBaselines)){
+            baseline.reset();
+        }
     }
     loadAutosave(){
         const stored = localStorage.getItem(checkpointKey);
@@ -613,7 +662,7 @@ class KAITrainer{
     getPolicyGradients(outputs, experience, shootingScale){
         const stage = trainingStages[this.stageIndex];
         const actions = experience.action;
-        const aimAdvantage = this.applyRewardsBaseline(experience)
+        const aimAdvantage = this.rewardBaselines.aim.apply(experience.state, experience.aimReturn);
 
         const rewardScale = Math.max(
             1,
@@ -621,14 +670,11 @@ class KAITrainer{
             Math.abs(stage.missReward)
         );
 
-        const projectileReward =
-            experience.projectileReturn / rewardScale;
+        const projectileReward = experience.projectileReturn / rewardScale;
+        const directionalReward = aimAdvantage + projectileReward;
 
-        const directionalReward =
-            aimAdvantage + projectileReward;
-
-        const canShoot =
-            stage.actionMask[3] && experience.state[8] >= 1;
+        const canShoot = stage.actionMask[3] && experience.state[8] >= 1;
+        const shootingAdvantage = canShoot ? this.rewardBaselines.shooting.apply(experience.state, experience.shootingReward) : 0;
 
         return [
             stage.actionMask[0]
@@ -650,35 +696,14 @@ class KAITrainer{
                 ? this.getShootingGradient(
                     outputs[3],
                     actions[3],
-                    projectileReward * shootingScale
+                    shootingAdvantage * shootingScale
                 ) : 0
         ];
     }
-    applyRewardsBaseline(experience){
-        const normalized = (experience.state[7] + 1) / 2;
-
-        const index =  Math.max(
-            0,
-            Math.min(
-                this.baselineBins - 1,
-                Math.floor(normalized * this.baselineBins)
-            )
-        );
-
-        this.rewardSums[index] += experience.aimReturn;
-        this.rewardCounts[index]++;
-
-        return experience.aimReturn - this.rewardBaselines[index];
-    }
     updateBaseline(){
-        for (let i = 0; i < this.baselineBins; i++){
-            if (this.rewardCounts[i] > 0){
-                this.rewardBaselines[i] = this.rewardSums[i] / this.rewardCounts[i];
-            }
+        for (const baseline of Object.values(this.rewardBaselines)){
+            baseline.update();
         }
-
-        this.rewardSums.fill(0);
-        this.rewardCounts.fill(0);
     }
     getTrainingStatistics(){
         let experienceCount = 0;
@@ -933,6 +958,12 @@ class KAIActionExperience{
             this.projRewards += stage.hitReward;
         }
         this.rewards = this.aimRewards + this.projRewards;
+        this.shootingReward = 0;
+        if (this.results[1] === 1) {
+            this.shootingReward = -1;
+        } else if (this.results[1] === 2) {
+            this.shootingReward = 1;
+        }
     }
 }
 ///////////////////////////////////////////////////////////////////////////////////////////////////
