@@ -240,6 +240,8 @@ export class KAITrainingDashboard {
                 ${this.metric("Mean aim error", "aimError")}
                 ${this.metric("Final alignment rate", "alignmentRate")}
                 ${this.metric("Pursuit success", "pursuit")}
+                ${this.metric("Approach kills", "approachKills")}
+                ${this.metric("Close exposure", "closeExposure")}
                 ${this.metric("Total reward", "reward")}
                 ${this.metric("Targets destroyed", "targets")}
                 ${this.metric("Hits / shots", "hits")}
@@ -428,6 +430,9 @@ export class KAITrainingDashboard {
 
         this.lastStatistics = stats;
         this.lastStageIndex = this.trainer.stageIndex;
+        const approachingStage = this.trainer.stageIndex === 5;
+        this.fields.approachKills.parentElement.style.display = approachingStage ? "" : "none";
+        this.fields.closeExposure.parentElement.style.display = approachingStage ? "" : "none";
 
         if (stats !== null){
             this.set("resultsTitle",
@@ -455,6 +460,16 @@ export class KAITrainingDashboard {
                 : "N/A"
             );
 
+            this.set("approachKills", Number.isFinite(stats.approachKillRate)
+                ? `${stats.approachTargetsDestroyed}/${stats.approachEncounters} (${(stats.approachKillRate * 100).toFixed(1)}%)`
+                : "N/A"
+            );
+
+            this.set("closeExposure", Number.isFinite(stats.approachCloseRate)
+                ? `${(stats.approachCloseRate * 100).toFixed(1)}%`
+                : "N/A"
+            );
+
             this.set("reward",
                 `${stats.totalReward >= 0 ? "+" : ""}${
                     stats.totalReward.toFixed(2)
@@ -478,6 +493,8 @@ export class KAITrainingDashboard {
                 "aimError",
                 "alignmentRate",
                 "pursuit",
+                "approachKills",
+                "closeExposure",
                 "reward",
                 "targets",
                 "hits",

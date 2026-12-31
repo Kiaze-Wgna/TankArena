@@ -82,6 +82,25 @@ const trainingStages = [
         alignmentTolerance: 5 * Math.PI / 180,
         hitReward: 10,
         missReward: -2
+    },
+    {
+        name: "Approaching Enemy",
+        learningRate: 0.0025,
+        actionMask: [true, true, true, true],
+        framesPerGeneration: 3600,
+        targetBehavior: "mixedApproach",
+
+        movementActionFrames: 30,
+        movementNeutral: 0.25,
+        movementRewardScale: 10,
+        shootingRange: 35,
+        rangeControl: true,
+
+        aimRewardMultiplier: 1,
+        alignmentReward: 0.5,
+        alignmentTolerance: 5 * Math.PI / 180,
+        hitReward: 10,
+        missReward: -2
     }
 ];
 
@@ -599,8 +618,20 @@ class KAITrainer{
             }
         }
 
-        for (const section of this.sections) {
-            section.initializeTraining(this.kai, trainingStages[this.stageIndex].targetBehavior ?? "stationary");
+        const stage = trainingStages[this.stageIndex];
+        for (const [index, section] of this.sections.entries()) {
+            let targetBehavior = stage.targetBehavior ?? "stationary";
+            let spawnRange = null;
+
+            if (targetBehavior === "mixedApproach"){
+                // Six approaching encounters, three pursuit refreshers.
+                // Rotate the assignment so every arena sees both behaviours.
+                targetBehavior = (index + this.generation) % 3 === 0
+                    ? "retreat" : "approach";
+                spawnRange = targetBehavior === "approach" ? [12, 35] : [30, 65];
+            }
+
+            section.initializeTraining(this.kai, targetBehavior, spawnRange);
             section.kaiTank.policyTemperature = this.policyTemperature;
         }
         this.currentFrame = 0;
@@ -799,10 +830,22 @@ class KAITrainer{
         let pursuitAttempts = 0;
         let pursuitSuccesses = 0;
         let totalApproachDistance = 0;
+        let approachEncounters = 0;
+        let approachTargetsDestroyed = 0;
+        let approachHits = 0;
+        let approachShots = 0;
+        let approachFrames = 0;
+        let approachCloseFrames = 0;
         const shootingRange = trainingStages[this.stageIndex].shootingRange;
 
         for (const section of this.sections){
-            if (shootingRange !== undefined && section.initialTargetDistance > shootingRange){
+            const isApproaching = section.target.behavior === "approach";
+            if (isApproaching){
+                approachEncounters++;
+                if (section.target.tank.dead) approachTargetsDestroyed++;
+            }
+
+            if (!isApproaching && shootingRange !== undefined && section.initialTargetDistance > shootingRange){
                 pursuitAttempts++;
                 if (section.minimumTargetDistance <= shootingRange) pursuitSuccesses++;
                 totalApproachDistance += section.initialTargetDistance - section.minimumTargetDistance;
@@ -832,6 +875,13 @@ class KAITrainer{
                             experience.projRewards;
 
                 totalAimError += experience.aimError;
+
+                if (isApproaching){
+                    approachFrames++;
+                    if (getStateDistance(experience.state) < 8) approachCloseFrames++;
+                    if (experience.results[1] === 2) approachHits++;
+                    if (experience.results[1] === 1 || experience.results[1] === 2) approachShots++;
+                }
 
                 if (experience.results[1] === 2){
                     hits++;
@@ -864,6 +914,15 @@ class KAITrainer{
             pursuitSuccesses,
             pursuitSuccessRate: pursuitAttempts > 0 ? pursuitSuccesses / pursuitAttempts : null,
             meanApproachDistance: pursuitAttempts > 0 ? totalApproachDistance / pursuitAttempts : null,
+            approachEncounters,
+            approachTargetsDestroyed,
+            approachKillRate: approachEncounters > 0 ? approachTargetsDestroyed / approachEncounters : null,
+            approachHits,
+            approachShots,
+            approachAccuracy: approachShots > 0 ? approachHits / approachShots : null,
+            approachFrames,
+            approachCloseFrames,
+            approachCloseRate: approachFrames > 0 ? approachCloseFrames / approachFrames : null,
         };
     }
     trainNewModel(){
@@ -920,10 +979,12 @@ class KAISectionTrainer{
         this.kaiTank.setTarget(this.target.tank);
         this.target.setTarget(this.kaiTank.tank);
     }
-    initializeTraining(kai, targetBehavior = "stationary"){
+    initializeTraining(kai, targetBehavior = "stationary", spawnRange = null){
         this.target.reset(targetBehavior);
-        this.kaiTank.reset();
-        if (targetBehavior === "retreat") this.target.faceAwayFromTarget();
+        this.kaiTank.reset(spawnRange);
+        if (targetBehavior === "retreat" || targetBehavior === "approach"){
+            this.target.faceTarget(targetBehavior === "retreat");
+        }
         this.initialTargetDistance = this.getTargetDistance();
         this.minimumTargetDistance = this.initialTargetDistance;
         this.kaiTank.kai = kai;
@@ -1058,6 +1119,18 @@ class KAIActionExperience{
                 ? (drive === 0 ? 0.25 : 0)
                 : drive * Math.cos(bearing) * desired;
 
+            if (stage.rangeControl){
+                // Positive when the target is moving away, negative when approaching.
+                const radialVelocity = maxVelocity * (
+                    this.state[2] * Math.cos(bearing) + this.state[3] * Math.sin(bearing)
+                );
+                const desired = Math.max(-1, Math.min(1, (distance - 25) / 8 + radialVelocity / 1.5));
+                this.driveReward = drive * Math.cos(bearing) * desired +
+                    (drive === 0 ? 0.25 * (1 - Math.abs(desired)) : 0);
+
+                if (distance < 25) this.driveReward *= 1.5;
+            }
+
             this.chassisReward = Math.abs(bearing) < Math.PI / 18
                 ? (turn === 0 ? 0.25 : 0)
                 : -turn * Math.max(-1, Math.min(1, bearing / (Math.PI / 4)));
@@ -1123,16 +1196,32 @@ class ScriptedEnemy{
     setTarget(target){
         this.target=target;
     }
-    faceAwayFromTarget(){
-        const dx = this.tank.obj.position.x - this.target.obj.position.x;
-        const dz = this.tank.obj.position.z - this.target.obj.position.z;
-        const angle = Math.atan2(dx, dz);
+    faceTarget(away = false){
+        const dx = this.target.obj.position.x - this.tank.obj.position.x;
+        const dz = this.target.obj.position.z - this.tank.obj.position.z;
+        const direction = away ? -1 : 1;
+        const angle = Math.atan2(direction * dx, direction * dz);
         this.tank.rotation = angle;
         this.tank.yawQuat.setFromAxisAngle(new THREE.Vector3(0, 1, 0), angle);
         this.tank.finalQuat.copy(this.tank.yawQuat);
         this.tank.updateProjection();
     }
     getScriptedControls(){
+        if (this.behavior === "approach"){
+            const dx = this.target.obj.position.x - this.tank.obj.position.x;
+            const dz = this.target.obj.position.z - this.tank.obj.position.z;
+            const angle = Math.atan2(dx, dz) - this.tank.rotation;
+            const error = Math.atan2(Math.sin(angle), Math.cos(angle));
+            return [
+                Math.abs(error) < Math.PI / 4 && this.tank.velocity.length() < 2,
+                false,
+                error < -0.12,
+                error > 0.12,
+                false,
+                false,
+                false
+            ];
+        }
         if (this.behavior === "retreat"){
             return [this.tank.velocity.length() < 1.5, false, false, false, false, false, false];
         }
@@ -1210,14 +1299,24 @@ class Enemy{
 
         this.tank.updateProjection();
     }
-    reset(){
+    reset(spawnRange = null){
         const targetX = this.target.obj.position.x / this.game.pixelPerMeter;
         const targetZ = this.target.obj.position.z / this.game.pixelPerMeter;
 
-        const startPosition = [
-            targetX + randnum(-enemyspawnrange, enemyspawnrange),
-            targetZ + randnum(-enemyspawnrange, enemyspawnrange)
-        ];
+        let startPosition;
+        if (spawnRange !== null){
+            const angle = randnum(-Math.PI, Math.PI);
+            const distance = randnum(spawnRange[0], spawnRange[1]);
+            startPosition = [
+                targetX + Math.sin(angle) * distance,
+                targetZ + Math.cos(angle) * distance
+            ];
+        } else {
+            startPosition = [
+                targetX + randnum(-enemyspawnrange, enemyspawnrange),
+                targetZ + randnum(-enemyspawnrange, enemyspawnrange)
+            ];
+        }
 
         this.tank.reset(startPosition)
         this.movementFrame = 0;
