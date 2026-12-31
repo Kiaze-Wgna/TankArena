@@ -17,6 +17,7 @@ const checkpointKey = "KAI-TA-checkpoint";
 const trainingStages = [
     {
         name: "Waiting to Start",
+        learningRate: 0.05,
         actionMask: [false, false, false, false],
         framesPerGeneration: 0,
         aimRewardMultiplier: 0,
@@ -25,6 +26,7 @@ const trainingStages = [
     },
     {
         name: "Turret Aiming",
+        learningRate: 0.005,
         actionMask: [false, false, true, false],
         framesPerGeneration: 600,
         aimRewardMultiplier: 1,
@@ -510,6 +512,10 @@ class KAITrainer{
         }
     }
     initializeTraining(){
+        if (trainingStages[this.stageIndex].learningRate !== undefined){
+            this.kai.learningRate = trainingStages[this.stageIndex].learningRate;
+        }
+
         this.policyTemperature = 1;
 
         if (this.stageIndex === 1){
