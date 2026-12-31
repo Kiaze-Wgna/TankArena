@@ -123,6 +123,29 @@ const trainingStages = [
         alignmentTolerance: 5 * Math.PI / 180,
         hitReward: 10,
         missReward: -2
+    },
+    {
+        name: "Self-Play",
+        learningRate: 0.0025,
+        actionMask: [true, true, true, true],
+        framesPerGeneration: 3600,
+        targetBehavior: "mixedSelfPlay",
+
+        movementActionFrames: 30,
+        movementNeutral: 0.25,
+        movementRewardScale: 10,
+        rangeControl: true,
+
+        combatWeight: 0.5,
+        combatGamma: 0.999,
+        opponentFireInterval: 2.25,
+        opponentRefreshGenerations: 5,
+
+        aimRewardMultiplier: 1,
+        alignmentReward: 0.5,
+        alignmentTolerance: 5 * Math.PI / 180,
+        hitReward: 10,
+        missReward: -2
     }
 ];
 
@@ -531,6 +554,7 @@ class KAITrainer{
         this.stageIndex = 0;
         this.pendingStage = 0;
         this.resumeStageIndex = 1;
+        this.selfPlay = null;
         this.rewardBaselines = {
             aim: new RewardBaseline(
                 36,
@@ -617,7 +641,28 @@ class KAITrainer{
             neuron.biasVelocity = 0;
         }
     }
+    // Freeze independent policy copies. Updating the learner must not mutate
+    // either the stage-entry benchmark or the current sparring partner.
+    prepareSelfPlay(){
+        if (this.stageIndex !== 7) return;
+        if (!this.selfPlay){
+            this.selfPlay = {
+                anchorGeneration: this.generation,
+                anchor: new KAI(),
+                recentGeneration: this.generation,
+                recent: new KAI()
+            };
+            this.selfPlay.anchor.initiateModel(structuredClone(this.kai.storeModel()));
+            this.selfPlay.recent.initiateModel(structuredClone(this.kai.storeModel()));
+        }
+        const refresh = trainingStages[7].opponentRefreshGenerations;
+        if (this.generation - this.selfPlay.recentGeneration >= refresh){
+            this.selfPlay.recent.initiateModel(structuredClone(this.kai.storeModel()));
+            this.selfPlay.recentGeneration = this.generation;
+        }
+    }
     initializeTraining(){
+        this.prepareSelfPlay();
         if (trainingStages[this.stageIndex].learningRate !== undefined){
             this.kai.learningRate = trainingStages[this.stageIndex].learningRate;
         }
@@ -660,7 +705,22 @@ class KAITrainer{
                 spawnRange = group === 0 ? [30, 65] : [20, 55];
             }
 
-            section.initializeTraining(this.kai, targetBehavior, spawnRange, stage);
+            let opponent = null;
+            if (targetBehavior === "mixedSelfPlay"){
+                const group = (index + this.generation) % 9;
+                if (group < 3){
+                    targetBehavior = "selfPlayAnchor";
+                    opponent = this.selfPlay.anchor;
+                } else if (group < 6){
+                    targetBehavior = "selfPlayRecent";
+                    opponent = this.selfPlay.recent;
+                } else {
+                    targetBehavior = ["combatStationary", "combatApproach", "retreat"][group - 6];
+                }
+                spawnRange = targetBehavior === "retreat" ? [30, 65] : [20, 55];
+            }
+
+            section.initializeTraining(this.kai, targetBehavior, spawnRange, stage, opponent);
             section.kaiTank.policyTemperature = this.policyTemperature;
         }
         this.currentFrame = 0;
@@ -709,7 +769,27 @@ class KAITrainer{
         const loadedModel = new KAI();
         loadedModel.initiateModel(checkpoint.model);
 
+        let selfPlay = null;
+        if (checkpoint.stageIndex === 7){
+            const saved = checkpoint.selfPlay;
+            if (!saved || !Array.isArray(saved.anchorModel) || !Array.isArray(saved.recentModel) ||
+                !Number.isInteger(saved.anchorGeneration) || !Number.isInteger(saved.recentGeneration) ||
+                saved.anchorGeneration < 0 || saved.anchorGeneration > saved.recentGeneration ||
+                saved.recentGeneration > checkpoint.generation){
+                throw new Error("Stage 7 checkpoint is missing its frozen opponents.");
+            }
+            selfPlay = {
+                anchorGeneration: saved.anchorGeneration,
+                anchor: new KAI(),
+                recentGeneration: saved.recentGeneration,
+                recent: new KAI()
+            };
+            selfPlay.anchor.initiateModel(structuredClone(saved.anchorModel));
+            selfPlay.recent.initiateModel(structuredClone(saved.recentModel));
+        }
+
         this.kai = loadedModel;
+        this.selfPlay = selfPlay;
         this.resumeStageIndex = checkpoint.stageIndex;
         this.generation = checkpoint.generation;
         this.trainingHistory = checkpoint.trainingHistory;
@@ -732,7 +812,13 @@ class KAITrainer{
             stageIndex: this.stageIndex === 0 ? this.resumeStageIndex : this.stageIndex,
             generation: this.generation,
             model: this.kai.storeModel(),
-            trainingHistory: this.trainingHistory
+            trainingHistory: this.trainingHistory,
+            ...(this.selfPlay ? { selfPlay: {
+                anchorGeneration: this.selfPlay.anchorGeneration,
+                anchorModel: this.selfPlay.anchor.storeModel(),
+                recentGeneration: this.selfPlay.recentGeneration,
+                recentModel: this.selfPlay.recent.storeModel()
+            }} : {})
         };
     }
     saveCheckpoint(){
@@ -764,6 +850,7 @@ class KAITrainer{
                     this.initializeInactiveInputs();
                     this.initializeInactiveOutputs();
                 }
+                this.prepareSelfPlay();
                 this.saveCheckpoint();
                 this.initializeTraining();
             }
@@ -876,23 +963,45 @@ class KAITrainer{
         let duelDamageDealt = 0;
         let duelDamageTaken = 0;
         let combatReward = 0;
+        let anchorCount = 0, anchorWins = 0, anchorDraws = 0;
+        let recentCount = 0, recentWins = 0, recentDraws = 0;
+        let scriptedCount = 0, scriptedWins = 0, scriptedDraws = 0;
+        let retreatCount = 0, retreatKills = 0;
         const shootingRange = trainingStages[this.stageIndex].shootingRange;
 
         for (const section of this.sections){
             const isApproaching = section.target.behavior === "approach";
-            const isDuel = section.target.behavior === "combatStationary" ||
-                           section.target.behavior === "combatApproach";
+            const isAnchor = section.target.behavior === "selfPlayAnchor";
+            const isRecent = section.target.behavior === "selfPlayRecent";
+            const isScriptedDuel = section.target.behavior === "combatStationary" ||
+                                   section.target.behavior === "combatApproach";
+            const isDuel = isAnchor || isRecent || isScriptedDuel;
             if (isDuel){
                 duelCount++;
                 const selfDead = section.kaiTank.tank.dead;
                 const targetDead = section.target.tank.dead;
-                if (targetDead && !selfDead) duelWins++;
-                else if (selfDead && !targetDead) duelLosses++;
+                const win = targetDead && !selfDead;
+                const loss = selfDead && !targetDead;
+                const draw = !win && !loss;
+                if (win) duelWins++;
+                else if (loss) duelLosses++;
                 else duelDraws++;
+
+                if (isAnchor){
+                    anchorCount++; anchorWins += Number(win); anchorDraws += Number(draw);
+                } else if (isRecent){
+                    recentCount++; recentWins += Number(win); recentDraws += Number(draw);
+                } else {
+                    scriptedCount++; scriptedWins += Number(win); scriptedDraws += Number(draw);
+                }
 
                 if (!selfDead) duelSurvivors++;
                 duelDamageDealt += tankStartingHealth - section.target.tank.hp;
                 duelDamageTaken += tankStartingHealth - section.kaiTank.tank.hp;
+            }
+            if (section.target.behavior === "retreat"){
+                retreatCount++;
+                if (section.target.tank.dead) retreatKills++;
             }
             if (isApproaching){
                 approachEncounters++;
@@ -987,6 +1096,15 @@ class KAITrainer{
             duelDamageDealt,
             duelDamageTaken,
             combatReward,
+            anchorGeneration: this.stageIndex === 7 ? this.selfPlay?.anchorGeneration : null,
+            recentGeneration: this.stageIndex === 7 ? this.selfPlay?.recentGeneration : null,
+            anchorCount, anchorWins, anchorDraws,
+            anchorScore: anchorCount ? (anchorWins + 0.5 * anchorDraws) / anchorCount : null,
+            recentCount, recentWins, recentDraws,
+            recentScore: recentCount ? (recentWins + 0.5 * recentDraws) / recentCount : null,
+            scriptedCount, scriptedWins, scriptedDraws,
+            scriptedWinRate: scriptedCount ? scriptedWins / scriptedCount : null,
+            retreatCount, retreatKills
         };
     }
     trainNewModel(){
@@ -1043,9 +1161,35 @@ class KAISectionTrainer{
         this.kaiTank.setTarget(this.target.tank);
         this.target.setTarget(this.kaiTank.tank);
     }
-    initializeTraining(kai, targetBehavior = "stationary", spawnRange = null, stage = {}){
+    initializeTraining(kai, targetBehavior = "stationary", spawnRange = null, stage = {}, opponent = null){
         this.target.reset(targetBehavior, stage.opponentFireInterval);
         this.kaiTank.reset(spawnRange);
+        this.target.peer = null;
+        if (opponent){
+            // Reuse the existing opponent tank; no new mesh, collider or tank-list entry.
+            if (!this.peerController) this.peerController = new Enemy(this.game, false);
+            const peer = this.peerController;
+            peer.tank = this.target.tank;
+            peer.target = this.kaiTank.tank;
+            peer.kai = opponent;
+            peer.policyTemperature = 1;
+            peer.movementFrame = 0;
+            peer.heldMovement = [0, 0];
+            peer.movementDecision = false;
+            peer.tank.turretPivot.rotation.y = randnum(-Math.PI, Math.PI);
+            // Randomize which side occupies the centre versus offset spawn.
+            if (Math.random() < 0.5){
+                const own = this.kaiTank.tank;
+                const ppm = this.game.pixelPerMeter;
+                const ownPos = [own.obj.position.x / ppm, own.obj.position.z / ppm];
+                const otherPos = [peer.tank.obj.position.x / ppm, peer.tank.obj.position.z / ppm];
+                own.setPosition(otherPos);
+                peer.tank.setPosition(ownPos);
+                own.updateProjection();
+                peer.tank.updateProjection();
+            }
+            this.target.peer = peer;
+        }
         if (targetBehavior === "retreat" || targetBehavior === "approach" ||
             targetBehavior === "combatStationary" || targetBehavior === "combatApproach"){
             this.target.faceTarget(targetBehavior === "retreat");
@@ -1079,6 +1223,25 @@ class KAISectionTrainer{
                     tank.updateState();
                 }
             }
+        } else if (this.target.peer){
+            // Both policies decide before either tank advances physics.
+            const peer = this.target.peer;
+            const createdProjectile = this.kaiTank.prepareAction(stage.actionMask, stage);
+            peer.prepareAction(stage.actionMask, stage);
+            // Alternate physics update order to avoid systematic first-mover bias.
+            if ((currentFrame + this.quadrantX + this.quadrantY) % 2 === 0){
+                this.kaiTank.tank.update();
+                peer.tank.update();
+            } else {
+                peer.tank.update();
+                this.kaiTank.tank.update();
+            }
+            this.minimumTargetDistance = Math.min(this.minimumTargetDistance, this.getTargetDistance());
+            this.experiences.push(new KAIActionExperience(
+                currentFrame, this, createdProjectile,
+                [...this.kaiTank.kai_input], [...this.kaiTank.kai_actions],
+                this.kaiTank.movementDecision
+            ));
         } else {
             this.target.update();
             // The scripted opponent may have killed KAI during its update.
@@ -1591,7 +1754,7 @@ class Enemy{
                 ? (Math.random() < kaiOutputs[3] ? 1 : 0) : 0
         ];
     }
-    update(actionMask = [true, true, true, true], stage = {}){
+    prepareAction(actionMask = [true, true, true, true], stage = {}){
         let createdProjectile = null;
         this.tank.updateState()
         if (!this.tank.dead) {
@@ -1621,7 +1784,11 @@ class Enemy{
                 createdProjectile = this.tank.shoot();
             }
         }
-        this.tank.update()
+        return createdProjectile;
+    }
+    update(actionMask = [true, true, true, true], stage = {}){
+        const createdProjectile = this.prepareAction(actionMask, stage);
+        this.tank.update();
         return createdProjectile;
     }
 };

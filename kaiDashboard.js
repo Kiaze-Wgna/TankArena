@@ -245,6 +245,10 @@ export class KAITrainingDashboard {
                 ${this.metric("Duel win rate", "duelWins")}
                 ${this.metric("Losses / draws", "duelLosses")}
                 ${this.metric("HP dealt / taken", "duelDamage")}
+                ${this.metric("Entry model score", "anchorScore")}
+                ${this.metric("Recent model score", "recentScore")}
+                ${this.metric("Scripted wins", "scriptedWins")}
+                ${this.metric("Retreating targets", "retreatKills")}
                 ${this.metric("Total reward", "reward")}
                 ${this.metric("Targets destroyed", "targets")}
                 ${this.metric("Hits / shots", "hits")}
@@ -436,11 +440,16 @@ export class KAITrainingDashboard {
         const approachingStage = this.trainer.stageIndex === 5;
         this.fields.approachKills.parentElement.style.display = approachingStage ? "" : "none";
         this.fields.closeExposure.parentElement.style.display = approachingStage ? "" : "none";
-        const combatStage = this.trainer.stageIndex === 6;
-        this.fields.pursuit.parentElement.style.display = combatStage ? "none" : "";
-        for (const field of ["duelWins", "duelLosses", "duelDamage"]){
-            this.fields[field].parentElement.style.display = combatStage ? "" : "none";
+        const selfPlayStage = this.trainer.stageIndex === 7;
+        const combatStage = this.trainer.stageIndex === 6 || selfPlayStage;
+        for (const field of ["anchorScore", "recentScore", "scriptedWins", "retreatKills"]){
+            this.fields[field].parentElement.style.display = selfPlayStage ? "" : "none";
         }
+        this.fields.pursuit.parentElement.style.display = combatStage ? "none" : "";
+        for (const field of ["duelWins", "duelLosses"]){
+            this.fields[field].parentElement.style.display = combatStage && !selfPlayStage ? "" : "none";
+        }
+        this.fields.duelDamage.parentElement.style.display = combatStage ? "" : "none";
 
         if (stats !== null){
             this.set("resultsTitle",
@@ -486,6 +495,15 @@ export class KAITrainingDashboard {
             this.set("duelDamage", stats.duelCount > 0
                 ? `${stats.duelDamageDealt} / ${stats.duelDamageTaken}` : "N/A");
 
+            this.set("anchorScore", Number.isFinite(stats.anchorScore)
+                ? `${(stats.anchorScore * 100).toFixed(1)}% (G${stats.anchorGeneration})` : "N/A");
+            this.set("recentScore", Number.isFinite(stats.recentScore)
+                ? `${(stats.recentScore * 100).toFixed(1)}% (G${stats.recentGeneration})` : "N/A");
+            this.set("scriptedWins", stats.scriptedCount > 0
+                ? `${stats.scriptedWins} / ${stats.scriptedCount}` : "N/A");
+            this.set("retreatKills", stats.retreatCount > 0
+                ? `${stats.retreatKills} / ${stats.retreatCount}` : "N/A");
+
             this.set("reward",
                 `${stats.totalReward >= 0 ? "+" : ""}${
                     stats.totalReward.toFixed(2)
@@ -514,6 +532,10 @@ export class KAITrainingDashboard {
                 "duelWins",
                 "duelLosses",
                 "duelDamage",
+                "anchorScore",
+                "recentScore",
+                "scriptedWins",
+                "retreatKills",
                 "reward",
                 "targets",
                 "hits",
@@ -564,18 +586,27 @@ export class KAITrainingDashboard {
             0, 180, "°"
         );
 
-        const combatStage = this.trainer.stageIndex === 6;
+        const selfPlayStage = this.trainer.stageIndex === 7;
+        const combatStage = this.trainer.stageIndex === 6 || selfPlayStage;
         this.fields.rewardChart
             .closest(".chart")
             .querySelector(".chart-title")
-            .textContent = combatStage ? "Duel Win Rate (%)" : "Total Reward";
+            .textContent = selfPlayStage ? "Entry Model Score (10-gen avg, %)"
+                : combatStage ? "Duel Win Rate (%)" : "Total Reward";
 
         const rewards = history.map(s => s.totalReward);
+        const anchorTrend = selfPlayStage ? history.map((_, i) => {
+            const recent = history.slice(Math.max(0, i - 9), i + 1);
+            const matches = recent.reduce((sum, s) => sum + (s.anchorCount ?? 0), 0);
+            const points = recent.reduce((sum, s) =>
+                sum + (s.anchorWins ?? 0) + 0.5 * (s.anchorDraws ?? 0), 0);
+            return matches ? 100 * points / matches : null;
+        }) : [];
 
         this.drawChart(
             this.fields.rewardChart,
-            combatStage
-                ? history.map(s => Number.isFinite(s.duelWinRate) ? s.duelWinRate * 100 : null)
+            selfPlayStage ? anchorTrend
+                : combatStage ? history.map(s => Number.isFinite(s.duelWinRate) ? s.duelWinRate * 100 : null)
                 : rewards,
             "#2ca02c",
             combatStage ? 0 : Math.min(0, ...rewards),
