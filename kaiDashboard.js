@@ -242,6 +242,9 @@ export class KAITrainingDashboard {
                 ${this.metric("Pursuit success", "pursuit")}
                 ${this.metric("Approach kills", "approachKills")}
                 ${this.metric("Close exposure", "closeExposure")}
+                ${this.metric("Duel win rate", "duelWins")}
+                ${this.metric("Losses / draws", "duelLosses")}
+                ${this.metric("HP dealt / taken", "duelDamage")}
                 ${this.metric("Total reward", "reward")}
                 ${this.metric("Targets destroyed", "targets")}
                 ${this.metric("Hits / shots", "hits")}
@@ -433,6 +436,11 @@ export class KAITrainingDashboard {
         const approachingStage = this.trainer.stageIndex === 5;
         this.fields.approachKills.parentElement.style.display = approachingStage ? "" : "none";
         this.fields.closeExposure.parentElement.style.display = approachingStage ? "" : "none";
+        const combatStage = this.trainer.stageIndex === 6;
+        this.fields.pursuit.parentElement.style.display = combatStage ? "none" : "";
+        for (const field of ["duelWins", "duelLosses", "duelDamage"]){
+            this.fields[field].parentElement.style.display = combatStage ? "" : "none";
+        }
 
         if (stats !== null){
             this.set("resultsTitle",
@@ -470,6 +478,14 @@ export class KAITrainingDashboard {
                 : "N/A"
             );
 
+            this.set("duelWins", Number.isFinite(stats.duelWinRate)
+                ? `${stats.duelWins}/${stats.duelCount} (${(stats.duelWinRate * 100).toFixed(1)}%)`
+                : "N/A");
+            this.set("duelLosses", stats.duelCount > 0
+                ? `${stats.duelLosses} / ${stats.duelDraws}` : "N/A");
+            this.set("duelDamage", stats.duelCount > 0
+                ? `${stats.duelDamageDealt} / ${stats.duelDamageTaken}` : "N/A");
+
             this.set("reward",
                 `${stats.totalReward >= 0 ? "+" : ""}${
                     stats.totalReward.toFixed(2)
@@ -495,6 +511,9 @@ export class KAITrainingDashboard {
                 "pursuit",
                 "approachKills",
                 "closeExposure",
+                "duelWins",
+                "duelLosses",
+                "duelDamage",
                 "reward",
                 "targets",
                 "hits",
@@ -545,14 +564,23 @@ export class KAITrainingDashboard {
             0, 180, "°"
         );
 
+        const combatStage = this.trainer.stageIndex === 6;
+        this.fields.rewardChart
+            .closest(".chart")
+            .querySelector(".chart-title")
+            .textContent = combatStage ? "Duel Win Rate (%)" : "Total Reward";
+
         const rewards = history.map(s => s.totalReward);
 
         this.drawChart(
             this.fields.rewardChart,
-            rewards,
+            combatStage
+                ? history.map(s => Number.isFinite(s.duelWinRate) ? s.duelWinRate * 100 : null)
+                : rewards,
             "#2ca02c",
-            Math.min(0, ...rewards),
-            Math.max(1, ...rewards)
+            combatStage ? 0 : Math.min(0, ...rewards),
+            combatStage ? 100 : Math.max(1, ...rewards),
+            combatStage ? "%" : ""
         );
     }
 
