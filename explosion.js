@@ -18,8 +18,8 @@ export class Explosion {
     this.currentFire = true;
     this.oldGroups = [];
 
-    this.stexture = new THREE.TextureLoader().load('/assets/smoke_blur.png');
-    this.ftexture = new THREE.TextureLoader().load('/assets/fire_desat.png');
+    this.stexture = game.effectAssets.smoke;
+    this.ftexture = game.effectAssets.fire;
 
     this.sound = new THREE.PositionalAudio(this.game.camera.listener);
     this.group.add(this.sound);
@@ -45,12 +45,10 @@ export class Explosion {
     });
 
     this.group.add(this.fire.points);
-    this.game.audioLoader.load("/assets/explosion.mp3", (buffer) => {
-      this.sound.setBuffer(buffer);
-      this.sound.setRefDistance(5 * this.pixelPerMeter);   // distance where volume is “normal”
-      this.sound.setVolume(5.0);
-      this.sound.play();
-    });
+    this.sound.setBuffer(this.game.effectAssets.audio);
+    this.sound.setRefDistance(5 * this.pixelPerMeter);
+    this.sound.setVolume(5.0);
+    this.sound.play();
   }
 
   _createSmoke() {
@@ -172,6 +170,7 @@ export class Explosion {
   }
 
   update() {
+    if (this.dead) return;
     this.time += this.game.time;
     
     if (this.time > (this.duration - 0.9) && this.continuous) {
@@ -226,12 +225,22 @@ export class Explosion {
     }
 
     if (!this.continuous && this.time > this.duration + 1.0) {
-      this.anchor.remove(this.group);
-      this.group.traverse(obj => {
+      this.dispose();
+    }
+  }
+
+  dispose(){
+    if (this.dead) return;
+    this.dead = true;
+    if (this.sound.isPlaying) this.sound.stop();
+    for (const group of [this.group, ...this.oldGroups.map(item => item.group)]){
+      group.removeFromParent();
+      group.traverse(obj => {
         if (obj.geometry) obj.geometry.dispose();
         if (obj.material) obj.material.dispose();
       });
-      this.dead = true;
     }
+    this.oldGroups = [];
+    // Smoke and fire textures are shared, preloaded assets owned by Game.
   }
 }

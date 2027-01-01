@@ -128,8 +128,25 @@ export class KAITrainingDashboard {
                     margin-top: 10px;
                 }
 
+                #kai-dashboard .load-controls button {
+                    display: flex;
+                    justify-content: center;
+                    align-items: center;
+                    gap: 6px;
+                }
+
+                #kai-dashboard .load-controls svg {
+                    flex-shrink: 0;
+                    width: 15px;
+                    height: 15px;
+                }
+
                 #kai-dashboard [data-field="loadMessage"] {
                     margin-top: 5px;
+                }
+
+                #kai-dashboard [data-field="loadMessage"]:empty {
+                    display: none !important;
                 }
                 
                 #kai-dashboard .export-controls {
@@ -151,10 +168,16 @@ export class KAITrainingDashboard {
                     cursor: pointer;
                 }
 
+                #kai-dashboard .training-controls {
+                    display: grid;
+                    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+                    gap: 8px;
+                    margin-top: 8px;
+                }
+
                 #kai-dashboard .start-button {
-                    flex: none;
+                    min-width: 0;
                     width: 100%;
-                    margin-top: 10px;
                     background: #1f77b4;
                     color: white;
                     border: 1px solid #1a689d;
@@ -163,6 +186,15 @@ export class KAITrainingDashboard {
 
                 #kai-dashboard .start-button:hover:not(:disabled) {
                     background: #1a689d;
+                }
+
+                #kai-dashboard .auto-button {
+                    background: #38763d;
+                    border-color: #2a6230;
+                }
+
+                #kai-dashboard .auto-button:hover:not(:disabled) {
+                    background: #2a6230;
                 }
 
                 #kai-dashboard .start-button:disabled {
@@ -177,7 +209,7 @@ export class KAITrainingDashboard {
                 }
 
                 @media (max-width: 700px) {
-                    #kai-training-layout {
+                    #kai-training-layout[data-mode="training"] {
                         grid-template-columns: minmax(0, 1fr) !important;
                         grid-template-rows: minmax(0, 45vh)
                                             minmax(0, 1fr) !important;
@@ -214,8 +246,18 @@ export class KAITrainingDashboard {
             </div>
 
             <div class="load-controls" data-field="loadControls">
-                <button data-field="loadModel">Load Model</button>
-                <button data-field="loadAutosave">Load Autosave</button>
+                <button data-field="loadModel">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 16V3m-5 5 5-5 5 5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/>
+                    </svg>
+                    Load Model
+                </button>
+                <button data-field="loadAutosave">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 10a9 9 0 1 1 2 8M3 4v6h6M12 7v5l3 2"/>
+                    </svg>
+                    Load Autosave
+                </button>
             </div>
 
             <input
@@ -227,9 +269,11 @@ export class KAITrainingDashboard {
 
             <div class="label" data-field="loadMessage"></div>
 
-            <button class="start-button" data-field="start">
-                Start Training
-            </button>
+            <div class="training-controls">
+                <button class="start-button auto-button" data-field="auto">Auto Train</button>
+                <button class="start-button" data-field="start">Start Training</button>
+            </div>
+            <button data-field="returnTitle" style="flex:none;margin-top:8px">Return to Title Screen</button>
 
             <div class="section">
                 <div class="label" data-field="resultsTitle">
@@ -318,6 +362,9 @@ export class KAITrainingDashboard {
             this.trainer.advanceStage();
         });
 
+        this.fields.auto.addEventListener("click", () => this.trainer.toggleAutoTraining());
+        this.fields.returnTitle.addEventListener("click", () => this.trainer.game.showTitle());
+
         this.update();
         this.resizeObserver = new ResizeObserver(() => {
             this.updateCharts();
@@ -392,7 +439,10 @@ export class KAITrainingDashboard {
         const pending = this.trainer.pendingStage != 0;
         const finalStage = this.trainer.stageIndex === this.trainingStages.length - 1;
 
-        this.fields.start.disabled = !ready || pending || finalStage;
+        this.fields.start.disabled = !ready || pending || (finalStage && !this.trainer.trainingFinished);
+        this.fields.auto.disabled = !ready || pending;
+        this.set("auto", this.trainer.autoTraining ? "Stop Auto Advance" : "Auto Train");
+        this.fields.auto.title = this.trainer.autoTraining ? "Disable automatic advancement; manual training continues" : "Automatically advance after each stage generation budget";
 
         if (!ready){
             this.set("status", "● LOADING");
@@ -417,6 +467,12 @@ export class KAITrainingDashboard {
             } else {
                 this.set("start", "Advance Stage");
             }
+        }
+
+        if (this.trainer.trainingFinished){
+            this.set("status", "● COMPLETE");
+            this.fields.status.style.color = "#22863a";
+            this.set("start", "Continue Training");
         }
 
         this.set("frame", resolving

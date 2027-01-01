@@ -149,11 +149,11 @@ class Neuron {
 }
 
 export class KAI {
-    constructor(){
+    constructor(useTrainedWeights = true){
         this.initiateModel([
             inN,
             layers,
-            weights,
+            useTrainedWeights ? structuredClone(weights) : null,
             learningRate,
             momentum,
         ]);

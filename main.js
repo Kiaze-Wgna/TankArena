@@ -2,13 +2,13 @@ import * as THREE from "three";
 import { Explosion } from "./explosion.js";
 import { KAI } from "./kai.js";
 import { KAITrainingDashboard } from "./kaiDashboard.js";
+import { SurvivalRun, TankArenaUI } from "./gameUI.js";
 import { GLTFLoader } from "jsm/loaders/GLTFLoader.js";
 import { RGBELoader } from "jsm/loaders/RGBELoader.js";
 import {OrbitControls} from "jsm/controls/OrbitControls.js"
 
 //control panel
-const kaiTesting = false;
-const locked = !kaiTesting;
+const autoTrainGenerations = [0, 500, 60, 40, 80, 30, 40, 120];
 const smoothKAIOutputs = true;
 const aimReturnGamma = 0.95;
 const projectileReturnGamma = 0.99;
@@ -195,8 +195,9 @@ function fadeOut(sound, duration = 0.7) {
     gain.setValueAtTime(gain.value, now);
     gain.linearRampToValueAtTime(0, now + duration);
 
-    setTimeout(() => {
-        sound.stop();
+    clearTimeout(sound.fadeTimer);
+    sound.fadeTimer = setTimeout(() => {
+        if (sound.isPlaying) sound.stop();
         gain.cancelScheduledValues(now);
         gain.setValueAtTime(1.0, sound.context.currentTime);
     }, duration * 500);
@@ -248,12 +249,8 @@ function isShootingDecision(state, actionMask, shootingRange = Infinity){
 class InputHandler {
     constructor(game){
         this.game = game;
-        if (locked){
-            window.addEventListener("click", () => {
-                document.body.requestPointerLock();
-            });
-        }
         window.addEventListener("keydown", e => {
+            if (!this.game.inputEnabled) return;
             if (((e.key === "ArrowUp")||(e.key === "w")||(e.key === "W"))&&(this.game.keyFwd==false)){
                 this.game.keyFwd=true;
             }
@@ -269,7 +266,7 @@ class InputHandler {
             if ((e.key === " ")&&(this.game.keyShoot==false)){
                 this.game.keyShoot=true;
             }
-            if (e.key === "Shift"){
+            if (e.key === "Shift" && !e.repeat){
                 if (this.game.keySKCam){
                     this.game.keySKCam=false;
                 } else {
@@ -278,6 +275,7 @@ class InputHandler {
             }
         });
         window.addEventListener("mousedown", e => {
+            if (!this.game.inputEnabled) return;
             if (e.button === 0) {
                 this.game.keyShoot=true;
             }
@@ -302,6 +300,7 @@ class InputHandler {
                 this.game.keyShoot=false;
             }
         });
+        window.addEventListener("blur", () => this.game.clearInput());
         window.addEventListener("mouseup", e => {
             if (e.button === 0) {
                 this.game.keyShoot=false;
@@ -455,7 +454,7 @@ class Projectile{
                 for (let tank of this.tank.game.tankList) {
                     if (tank === this.tank || tank.dead) continue;
                     if (getDistance(tank.obj.position, this.bullet.position) < tankHitboxRadius) {
-                        if (tank.hit()){
+                        if (tank.hit(this.tank)){
                             this.dead = true;
                         } else {
                             const explosionPosition = this.bullet.position.clone();
@@ -491,8 +490,14 @@ class Projectile{
             }
         }
     }
+    dispose(){
+        if (this.bullet) this._dispose();
+        this.explosion?.dispose();
+        this.dead = true;
+        this.flying = false;
+    }
     _dispose() {
-        this.tank.game.scene.remove(this.bullet);
+        this.bullet.removeFromParent();
         this.bullet.geometry.dispose();
         this.bullet.material.dispose();
         this.bullet = null;
@@ -547,7 +552,7 @@ class RewardBaseline {
 class KAITrainer{
     constructor(game){
         this.game = game;
-        this.kai = new KAI();
+        this.kai = new KAI(false);
         this.sections = [];
         this.currentFrame = 0;
         this.generation = 0;
@@ -556,6 +561,8 @@ class KAITrainer{
         this.pendingStage = 0;
         this.resumeStageIndex = 1;
         this.selfPlay = null;
+        this.autoTraining = false;
+        this.trainingFinished = false;
         this.rewardBaselines = {
             aim: new RewardBaseline(
                 36,
@@ -734,8 +741,20 @@ class KAITrainer{
             );
     }
 
+    toggleAutoTraining(){
+        if (!this.isReady()) return;
+        this.autoTraining = !this.autoTraining;
+        if (this.autoTraining){
+            this.trainingFinished = false;
+            if (this.stageIndex === 0) this.advanceStage();
+        }
+    }
     advanceStage(){
         if (!this.isReady()) return;
+        if (this.trainingFinished){
+            this.trainingFinished = false;
+            return;
+        }
 
         if (this.pendingStage != 0) return;
 
@@ -835,7 +854,7 @@ class KAITrainer{
         }
     }
     update(){
-        if (this.stageIndex == 0) {
+        if (this.stageIndex == 0 || this.trainingFinished) {
             this.dashboard.update();
             return;
         }
@@ -845,6 +864,20 @@ class KAITrainer{
         if (this.currentFrame == -1) {
             if (!this.sections.some(section => section.hasPendingEffects())) {
                 this.trainNewModel()
+                if (this.autoTraining && this.pendingStage === 0){
+                    const completed = this.trainingHistory.filter(s => s.stageIndex === this.stageIndex).length;
+                    if (completed >= autoTrainGenerations[this.stageIndex]){
+                        if (this.stageIndex === trainingStages.length - 1){
+                            this.autoTraining = false;
+                            this.trainingFinished = true;
+                            this.saveCheckpoint();
+                            this.initializeTraining();
+                            this.dashboard.update();
+                            return;
+                        }
+                        this.pendingStage = this.stageIndex + 1;
+                    }
+                }
                 if (this.pendingStage != 0){
                     this.stageIndex = this.pendingStage;
                     this.pendingStage = 0;
@@ -1775,10 +1808,10 @@ class Enemy{
     prepareAction(actionMask = [true, true, true, true], stage = {}){
         let createdProjectile = null;
         this.tank.updateState()
-        if (!this.tank.dead && (kaiTesting || !this.target.dead)) {
+        if (!this.tank.dead && (this.game.mode === "training" || !this.target.dead)) {
             this.kai_input = this.getKAIInputs();
             this.kai.calculate(this.kai_input);
-            this.kai_actions = !kaiTesting && smoothKAIOutputs
+            this.kai_actions = this.game.mode !== "training" && smoothKAIOutputs
                 ? this.getGameplayActions(this.kai.outputs, actionMask, stage)
                 : this.getActions(this.kai.outputs, actionMask, stage);
             if (this.kai_actions[0] == 1){
@@ -1837,12 +1870,9 @@ class Player{
         this.cameraArm.rotation.y=Math.PI;
         this.cameraPivot.add(this.cameraArm);
         
-        if (locked){
-            this.cameraArm.add(this.game.camera.camera)
-        }
     }
     update(){
-        if (locked){
+        if (this.game.mode === "playing"){
             if ((this.game.keySCam) || (this.game.keySKCam)) {
                 this.cameraShootArm.add(this.game.camera.camera)
             } else {
@@ -1876,7 +1906,8 @@ class Player{
 class Tank{
     constructor(game,terrain,settings,startPosition,showHitbox){
         this.game=game
-        this.hp = tankStartingHealth;
+        this.maxHp = tankStartingHealth;
+        this.hp = this.maxHp;
         this.dead = false;
         this.explosion = null;
 
@@ -1997,9 +2028,43 @@ class Tank{
             position[1] * this.pixelPerMeter
         );
     }
-    reset(position = this.startPosition) {
+    createWreck(){
+        // Copy only the loaded model branches, never live audio, impact
+        // particles, hitboxes or other children attached to the tank.
+        const wreck = this.obj.clone(false);
+        const turretPivot = this.turretPivot.clone(false);
+        const gunPivot = this.gunPivot.clone(false);
+        wreck.add(this.chassisModel.clone(true));
+        wreck.add(turretPivot);
+        turretPivot.add(this.turret.clone(true));
+        turretPivot.add(gunPivot);
+        gunPivot.add(this.gun.clone(true));
+        return wreck;
+    }
+    clearEffects(){
+        for (const projectile of this.projectiles) projectile.dispose();
+        this.projectiles = [];
+        this.explosion?.dispose();
+        this.explosion = null;
+        this.stopSounds();
+    }
+    stopSounds(){
+        for (const sound of [this.trackSound, this.accSound, this.decSound, this.fireSound]){
+            clearTimeout(sound.fadeTimer);
+            if (sound.isPlaying) sound.stop();
+            sound.gain.gain.cancelScheduledValues(sound.context.currentTime);
+        }
+        this.trackSound.setVolume(0.7);
+        this.accSound.setVolume(1);
+        this.decSound.setVolume(1);
+        this.trackFade = this.accFade = this.decFade = false;
+    }
+    reset(position = this.startPosition, maxHp = tankStartingHealth) {
+        this.clearEffects();
+        this.lastHitBy = null;
         // Health
-        this.hp = tankStartingHealth;
+        this.maxHp = maxHp;
+        this.hp = this.maxHp;
         this.dead = false;
         this.explosion = null;
 
@@ -2036,7 +2101,9 @@ class Tank{
         this.updateProjection();
         this.updateState();
     }
-    hit() {
+    hit(attacker = null) {
+        if (this.dead) return false;
+        this.lastHitBy = attacker;
         if (this.hp <= projectileDamage) {
             this.hp = 0;
             this.dead = true;
@@ -2058,7 +2125,8 @@ class Tank{
                     }
                 }
             });
-            this.obj.add(gltf.scene);
+            this.chassisModel = gltf.scene;
+            this.obj.add(this.chassisModel);
             this.modelsLoaded++;
         });
         this.game.loader.load("/assets/turret.glb", (gltf) => {
@@ -2119,6 +2187,7 @@ class Tank{
             this.projectiles[i].update()
             if (this.projectiles[i].dead) {
                 this.projectiles.splice(i, 1);
+                i--;
             }
         }
     }
@@ -2139,7 +2208,8 @@ class Tank{
     updateState(){
         if (this.dead) {
             if (this.explosion == null) {
-                this.explosion = new Explosion(this.game, this.game.scene, this.obj.position, !kaiTesting);
+                this.explosion = new Explosion(this.game, this.game.scene, this.obj.position.clone(),
+                    this.game.mode === "playing" || this.game.mode === "gameover");
             } else {
                 this.explosion.update();
             }
@@ -2293,11 +2363,12 @@ class Camera{
         this.camera = new THREE.PerspectiveCamera(this.fov,this.aspect,this.nearLimit,this.farLimit);
         this.listener = new THREE.AudioListener();
         this.camera.add(this.listener);
-        if (locked){
+        {
             this.yaw = 0;
             this.pitch = 0;
             window.addEventListener("mousemove", e => {
-                if (!this.game.player.tank.dead) {
+                if (this.game.inputEnabled && !this.game.player.tank.dead) {
+                    this.game.turned = true;
                     this.yaw   -= e.movementX * 0.002;
                     this.pitch -= e.movementY * 0.002;
                     if ((this.game.keySCam)||(this.game.keySKCam)) {
@@ -2311,7 +2382,7 @@ class Camera{
             this.maxZoomScale = 1.5;
             this.zoomSpeed = 0.001;
             window.addEventListener("wheel", e => {
-                if ((!this.game.player.tank.dead)&&(!this.game.keySCam)&&(!this.game.keySKCam)){
+                if (this.game.inputEnabled && !this.game.player.tank.dead && !this.game.keySCam && !this.game.keySKCam){
                     this.game.player.cameraArm.position.x += e.deltaY * this.zoomSpeed * this.game.player.cameraXi;
                     this.game.player.cameraArm.position.x = Math.max(
                         this.minZoomScale * this.game.player.cameraXi,
@@ -2331,14 +2402,12 @@ class Camera{
                     );
                 }
             }, { passive: false });
-        } else{
-            this.camera.position.set(0,90000,-90000);
-            this.controls = new OrbitControls(this.camera, this.game.renderer.domElement)
         }
-        
+        this.controls = new OrbitControls(this.camera, this.game.renderer.domElement);
+        this.controls.enabled = false;
     }
     update(){
-        if (locked){
+        if (this.game.mode === "playing"){
             this.game.player.turretPivot.rotation.y = this.yaw;
             this.game.player.cameraPivot.rotation.x = this.pitch;
             this.game.player.gunPivot.rotation.x = -this.pitch;
@@ -2348,163 +2417,427 @@ class Camera{
 
 class Game{
     constructor(pixelPerMeter){
-        document.addEventListener("visibilitychange", () => {
-            if (document.hidden) {
-                this.hiddenLastTime = performance.now();
-            }
-        });
-        this.audioLoader = new THREE.AudioLoader();
-        this.pixelPerMeter=pixelPerMeter
-        // Renderer
-        this.width= window.innerWidth;
-        this.height= window.innerHeight;
+        this.mode = "loading";
+        this.pixelPerMeter = pixelPerMeter;
+        this.width = window.innerWidth;
+        this.height = window.innerHeight;
         this.renderer = new THREE.WebGLRenderer({antialias:true});
         this.renderer.shadowMap.enabled = true;
         this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-        if (kaiTesting){
-            this.trainingLayout = document.createElement("div");
-            this.trainingLayout.id = "kai-training-layout";
 
-            Object.assign(this.trainingLayout.style, {
-                position: "fixed",
-                inset: "0",
-                display: "grid",
-                gridTemplateColumns: "minmax(0, 1fr) clamp(300px, 25vw, 420px)",
-                gridTemplateRows: "minmax(0, 1fr)",
-                overflow: "hidden"
-            });
-
-            this.gameViewport = document.createElement("div");
-
-            Object.assign(this.gameViewport.style, {
-                minWidth: "0",
-                minHeight: "0",
-                overflow: "hidden"
-            });
-
-            this.trainingLayout.appendChild(this.gameViewport);
-            document.body.appendChild(this.trainingLayout);
-
-            this.gameViewport.appendChild(this.renderer.domElement);
-
-            this.width = this.gameViewport.clientWidth;
-            this.height = this.gameViewport.clientHeight;
-        } else {
-            document.body.appendChild(this.renderer.domElement);
-        }
-
+        this.trainingLayout = document.createElement("div");
+        this.trainingLayout.id = "kai-training-layout";
+        this.trainingLayout.dataset.mode = "loading";
+        Object.assign(this.trainingLayout.style, {
+            position:"fixed", inset:"0", display:"grid",
+            gridTemplateColumns:"minmax(0,1fr)", gridTemplateRows:"minmax(0,1fr)", overflow:"hidden"
+        });
+        this.gameViewport = document.createElement("div");
+        Object.assign(this.gameViewport.style, {position:"relative",minWidth:"0",minHeight:"0",overflow:"hidden",background:"#172018"});
+        this.trainingLayout.appendChild(this.gameViewport);
+        document.body.appendChild(this.trainingLayout);
+        this.gameViewport.appendChild(this.renderer.domElement);
         this.renderer.domElement.style.display = "block";
         this.renderer.setSize(this.width, this.height);
-        // Scene
-        this.scene = new THREE.Scene();
-        this.sun = new THREE.DirectionalLight(0xffffff, 1);
-        this.sun.position.set(500 * this.pixelPerMeter, 1000 * this.pixelPerMeter, 500 * this.pixelPerMeter);
+        this.camera = new Camera(this);
+        this.camera.listener.setMasterVolume(0); // Silent demo; gameplay audio starts on Play.
+        this.camera.camera.position.set(0, 4500, -7000);
+        this.camera.camera.lookAt(0, 0, 0);
 
-        this.sun.castShadow = true;
+        this.time = 0;
+        this.last_time = performance.now();
+        this.clearInput();
+        this.input = new InputHandler(this);
+        document.addEventListener("pointerlockchange", () => {
+            this.clearInput();
+            if (!this.inputEnabled && this.mode === "playing"){
+                for (const tank of this.tankList) tank.stopSounds();
+            }
+        });
+        document.addEventListener("visibilitychange", () => {
+            this.last_time = performance.now();
+            this.clearInput();
+        });
+        this.manager = new THREE.LoadingManager();
+        this.loadingError = false;
+        this.assetProgress = 0;
+        this.manager.onProgress = (url, loaded, total) => {
+            this.assetProgress = Math.min(.99, loaded / total);
+        };
+        this.manager.onError = url => {
+            this.loadingError = true;
+            console.error("TankArena asset failed to load:", url);
+        };
+        this.audioLoader = new THREE.AudioLoader(this.manager);
+        this.loader = new GLTFLoader(this.manager);
+        this.effectAssets = { smoke:null, fire:null, audio:null };
+        const textureLoader = new THREE.TextureLoader(this.manager);
+        textureLoader.load("/assets/smoke_blur.png", texture => this.effectAssets.smoke = texture);
+        textureLoader.load("/assets/fire_desat.png", texture => this.effectAssets.fire = texture);
+        this.audioLoader.load("/assets/explosion.mp3", buffer => this.effectAssets.audio = buffer);
 
-        // Shadow quality tuning
-        this.sun.shadow.mapSize.width = 2048;
-        this.sun.shadow.mapSize.height = 2048;
+        this.playWorld = this.createWorld();
+        this.activateWorld(this.playWorld);
+        this.player = new Player(this);
+        this.enemyPool = Array.from({length:3}, () => {
+            const enemy = new Enemy(this,false);
+            enemy.setTarget(this.player.tank);
+            return enemy;
+        });
+        this.playTanks = [this.player.tank, ...this.enemyPool.map(enemy => enemy.tank)];
+        this.effects = [];
+        this.wrecks = [];
+        this.setActiveTanks([]);
+        this.ui = new TankArenaUI(this);
 
-        this.sun.shadow.camera.left = -2000;
-        this.sun.shadow.camera.right = 2000;
-        this.sun.shadow.camera.top = 2000;
-        this.sun.shadow.camera.bottom = -2000;
-
-        this.scene.add(this.sun);
-        // time
-        this.last_time=performance.now();
-        this.current_time=performance.now();
-        this.time=0;
-        this.hiddenLastTime=0
-        // Game Keys
-        this.input=new InputHandler(this);
-        this.keyFwd=false;
-        this.keyBwd=false;
-        this.keyRight=false;
-        this.keyLeft=false;
-        this.keyShoot=false;
-        this.keySCam=false;
-        this.keySKCam=false;
-        this.loader= new GLTFLoader();
-        //Terrain
-        this.terrain=new Terrain(this)
-        // Camera
-        this.camera=new Camera(this)
-        // Environment
         this.pmrem = new THREE.PMREMGenerator(this.renderer);
         this.pmrem.compileEquirectangularShader();
-        new RGBELoader()
-            .setPath("/assets/")
-            .load("studio.hdr", (hdr) => {
-                this.envMap = this.pmrem.fromEquirectangular(hdr).texture;
-                this.scene.environment = this.envMap;
-                this.scene.background = this.envMap;
-                hdr.dispose();
-                this.pmrem.dispose();
-            });
+        new RGBELoader(this.manager).setPath("/assets/").load("studio.hdr", hdr => {
+            this.envMap = this.pmrem.fromEquirectangular(hdr).texture;
+            this.playWorld.scene.environment = this.envMap;
+            this.playWorld.scene.background = this.envMap;
+            hdr.dispose();
+            this.pmrem.dispose();
+        });
 
-        this.tankList = [];
-        if (kaiTesting) {
-            this.kaiTrainer = new KAITrainer(this)
-        } else {
-            // Player
-            this.player=new Player(this);
-            // Enemy
-            this.enemy = new Enemy(this,false);
-            this.enemy.setTarget(this.player.tank);
-        }
-        if (kaiTesting){
-            this.viewportObserver = new ResizeObserver(() => {
-                this.resize();
-            });
-
-            this.viewportObserver.observe(this.gameViewport);
-        }
+        this.viewportObserver = new ResizeObserver(() => this.resize());
+        this.viewportObserver.observe(this.gameViewport);
     }
-    resize(newWidth, newHeight){
-        if (this.gameViewport){
-            newWidth = this.gameViewport.clientWidth;
-            newHeight = this.gameViewport.clientHeight;
+    createWorld(){
+        const scene = new THREE.Scene();
+        const sun = new THREE.DirectionalLight(0xffffff, 1);
+        sun.position.set(500*this.pixelPerMeter,1000*this.pixelPerMeter,500*this.pixelPerMeter);
+        sun.castShadow = true;
+        sun.shadow.mapSize.width = sun.shadow.mapSize.height = 2048;
+        Object.assign(sun.shadow.camera,{left:-2000,right:2000,top:2000,bottom:-2000});
+        scene.add(sun);
+        if (this.envMap) scene.environment = scene.background = this.envMap;
+        return {scene, sun, tankList:[], terrain:null};
+    }
+    activateWorld(world){
+        this.scene = world.scene;
+        this.sun = world.sun;
+        this.tankList = world.tankList;
+        if (!world.terrain) world.terrain = new Terrain(this);
+        this.terrain = world.terrain;
+    }
+    setActiveTanks(tanks){
+        this.tankList.length = 0;
+        this.tankList.push(...tanks);
+        for (const tank of this.playTanks) tank.obj.visible = tanks.includes(tank);
+    }
+    get inputEnabled(){
+        return this.mode === "playing" && document.pointerLockElement === this.renderer.domElement && !document.hidden;
+    }
+    clearInput(){
+        this.keyFwd = this.keyBwd = this.keyRight = this.keyLeft = false;
+        this.keyShoot = this.keySCam = this.keySKCam = false;
+        this.turned = false;
+    }
+    requestPointerLock(){
+        this.camera.listener.context.resume().catch(console.warn);
+        try {
+            const request = this.renderer.domElement.requestPointerLock();
+            request?.catch(console.warn);
+        } catch (error){ console.warn(error); }
+    }
+    exitPointerLock(){
+        if (document.pointerLockElement === this.renderer.domElement) document.exitPointerLock();
+        this.clearInput();
+    }
+    resetPlayWorld(){
+        this.camera.camera.removeFromParent();
+        this.camera.controls.enabled = false;
+        for (const tank of this.playTanks) tank.clearEffects();
+        for (const effect of this.effects) effect.dispose();
+        this.effects.length = 0;
+        // Do not dispose geometry or materials: the live tanks share them.
+        for (const wreck of this.wrecks) wreck.removeFromParent();
+        this.wrecks.length = 0;
+        this.setActiveTanks([]);
+        this.clearInput();
+    }
+    resetEnemy(enemy, position, target){
+        enemy.target = target;
+        enemy.tank.reset(position);
+        enemy.movementFrame = 0;
+        enemy.heldMovement = [0,0];
+        enemy.movementDecision = false;
+        enemy.smoothedOutputs = null;
+        enemy.tank.turretPivot.rotation.y = randnum(-Math.PI,Math.PI);
+    }
+    showTitle(){
+        this.exitPointerLock();
+        if (this.mode === "training"){
+            for (const tank of this.tankList) tank.stopSounds();
+            this.kaiTrainer.dashboard.obj.style.display = "none";
+            this.activateWorld(this.playWorld);
+            this.trainingLayout.style.gridTemplateColumns = "minmax(0,1fr)";
+        }
+        this.mode = "title";
+        this.trainingLayout.dataset.mode = "title";
+        this.camera.listener.setMasterVolume(0);
+        this.resetPlayWorld();
+        const [a,b] = this.enemyPool;
+        // Vary the battlefield, engagement distance and approach direction.
+        const centerX = randnum(-55,55);
+        const centerZ = randnum(-55,55);
+        const angle = randnum(-Math.PI,Math.PI);
+        const radius = randnum(20,45)/2;
+        const dx = Math.sin(angle)*radius;
+        const dz = Math.cos(angle)*radius;
+        this.resetEnemy(a,[centerX-dx,centerZ-dz],b.tank);
+        this.resetEnemy(b,[centerX+dx,centerZ+dz],a.tank);
+        this.setActiveTanks([a.tank,b.tank]);
+        this.demoTime = 0;
+        this.demoEndTime = null;
+        this.demoCameraState = null;
+        this.renderer.domElement.style.opacity = "0";
+        this.ui.mode("title");
+        this.resize();
+    }
+    updateDemo(){
+        const [a,b] = this.enemyPool;
+        this.demoTime += this.time;
+        if (!a.tank.dead && !b.tank.dead){
+            a.prepareAction();
+            b.prepareAction();
+            a.tank.update();
+            b.tank.update();
+        } else {
+            this.demoEndTime ??= this.demoTime;
+            for (const tank of this.tankList){
+                tank.updateProjectiles();
+                if (tank.dead) tank.updateState();
+            }
+        }
+        this.updateDemoCamera(a.tank,b.tank);
+        // Hide the reset itself, not the title or its controls.
+        const remaining = Math.min(60-this.demoTime,
+            this.demoEndTime === null ? Infinity : 3-(this.demoTime-this.demoEndTime));
+        const fade = Math.max(0,Math.min(1,this.demoTime/.55,remaining/.55));
+        this.renderer.domElement.style.opacity = String(fade);
+        if (remaining <= 0) this.showTitle();
+    }
+    updateDemoCamera(a,b){
+        const camera = this.camera.camera;
+        const ppm = this.pixelPerMeter;
+        const dt = this.time;
+        const pa = a.obj.position;
+        const pb = b.obj.position;
+        const dx = pb.x-pa.x;
+        const dz = pb.z-pa.z;
+        const separation = Math.hypot(dx,dz)/ppm;
+        const midpoint = pa.clone().add(pb).multiplyScalar(.5);
+        midpoint.y += 1.2 * ppm;
+
+        // One continuous broadside shot; both tanks share the same focal point.
+        const bearing = Math.atan2(dx,-dz) + Math.PI/2;
+        const desiredAngle = bearing + .12*Math.sin(this.demoTime*.22);
+        const halfWidthFactor = Math.tan(camera.fov*Math.PI/360)*camera.aspect;
+        const desiredRadius = Math.max(13,
+            (separation/2+4)/(halfWidthFactor*.73),
+            separation/(2*halfWidthFactor*.58))*ppm;
+
+        // When they get close, gently raise the action above the centered menu.
+        const close = Math.max(0,Math.min(1,(20-separation)/15));
+        const desiredFrameY = .08 + .46*close;
+        if (this.demoCameraState === null){
+            this.demoCameraState = {
+                focus:midpoint, angle:desiredAngle,
+                radius:desiredRadius, frameY:desiredFrameY
+            };
+        }
+        const rig = this.demoCameraState;
+        rig.focus.lerp(midpoint,1-Math.exp(-dt*5));
+        rig.radius += (desiredRadius-rig.radius) *
+            (1-Math.exp(-dt*(desiredRadius>rig.radius ? 6 : 2)));
+        rig.frameY += (desiredFrameY-rig.frameY)*(1-Math.exp(-dt*2));
+
+        // The two broadside angles differ by 180 degrees. Always choose
+        // the nearer one so crossing tanks never causes a camera reversal.
+        if (separation > 3){
+            const delta = desiredAngle-rig.angle;
+            const turn = .5*Math.atan2(Math.sin(2*delta),Math.cos(2*delta));
+            rig.angle += Math.max(-.45*dt,Math.min(.45*dt,turn*(1-Math.exp(-dt*2))));
         }
 
-        this.width = Math.max(1, newWidth);
-        this.height = Math.max(1, newHeight);
+        const focus = rig.focus.clone();
+        const position = new THREE.Vector3(
+            focus.x + Math.sin(rig.angle)*rig.radius,
+            focus.y + Math.max(4*ppm,rig.radius*.3),
+            focus.z - Math.cos(rig.angle)*rig.radius
+        );
 
+        // Only a vertical composition offset: neither tank gets pushed
+        // off the side of the screen by the title layout.
+        const forward = focus.clone().sub(position).normalize();
+        const right = forward.clone().cross(new THREE.Vector3(0,1,0)).normalize();
+        const up = right.clone().cross(forward).normalize();
+        const halfHeight = position.distanceTo(focus)*Math.tan(camera.fov*Math.PI/360);
+        const offset = up.multiplyScalar(-rig.frameY*halfHeight);
+        position.add(offset);
+        focus.add(offset);
+        position.y = Math.max(position.y,
+            this.terrain.heightAt(position.x,position.z)+2*ppm);
+        camera.position.copy(position);
+        camera.lookAt(focus);
+    }
+    startGame(difficulty){
+        if (this.mode !== "title") return;
+        this.renderer.domElement.style.opacity = "1";
+        this.resetPlayWorld();
+        this.mode = "playing";
+        this.trainingLayout.dataset.mode = "playing";
+        this.run = new SurvivalRun(difficulty);
+        this.player.tank.reset(playerStartPosition, this.run.playerHealthHits * projectileDamage);
+        this.setActiveTanks([this.player.tank]);
+        this.camera.yaw = this.camera.pitch = 0;
+        this.player.cameraArm.position.set(this.player.cameraXi,this.player.cameraYi,this.player.cameraZi);
+        this.player.cameraArm.add(this.camera.camera);
+        this.camera.camera.position.set(0,0,0);
+        this.camera.camera.rotation.set(0,0,0);
+        this.camera.listener.setMasterVolume(1);
+        this.ui.mode("playing");
+        this.requestPointerLock();
+    }
+    enemySpawnPosition(){
+        const p = this.player.tank.obj.position;
+        const ppm = this.pixelPerMeter;
+        // Spawn on a ring in the player's vicinity. Prefer separation from existing tanks.
+        let candidate;
+        let best = -Infinity;
+        for (let i=0;i<24;i++){
+            const angle = Math.random()*Math.PI*2;
+            const distance = randnum(35,50);
+            const pos = [p.x/ppm + Math.sin(angle)*distance,p.z/ppm + Math.cos(angle)*distance];
+            const separation = Math.min(...this.tankList.filter(t => !t.dead).map(t =>
+                Math.hypot(pos[0]-t.obj.position.x/ppm,pos[1]-t.obj.position.z/ppm)));
+            if (separation > best){ best = separation; candidate = pos; }
+            if (separation >= 15) break;
+        }
+        return candidate;
+    }
+    spawnEnemy(index){
+        const enemy = this.enemyPool[index];
+        this.resetEnemy(enemy,this.enemySpawnPosition(),this.player.tank);
+        enemy.tank.obj.visible = true;
+        if (!this.tankList.includes(enemy.tank)) this.tankList.push(enemy.tank);
+    }
+    updateGame(){
+        if (!this.inputEnabled){
+            this.ui.updateHUD(this.run,this.player.tank,true);
+            return;
+        }
+        const moved = this.keyFwd || this.keyBwd || this.keyRight || this.keyLeft || this.turned;
+        this.turned = false;
+        this.run.update(this.time,moved,index => this.spawnEnemy(index));
+        this.camera.update();
+        this.player.update();
+        for (let i=0;i<this.run.spawned;i++){
+            const enemy = this.enemyPool[i];
+            if (!enemy.tank.dead) enemy.update();
+        }
+        for (let i=0;i<this.run.spawned;i++){
+            const tank = this.enemyPool[i].tank;
+            if (!tank.dead) continue;
+            if (tank.lastHitBy === this.player.tank) this.run.kills++;
+            // Keep the destruction effect visible at the previous location.
+            if (tank.explosion){
+                this.effects.push(tank.explosion);
+                tank.explosion = null;
+            }
+            if (!this.player.tank.dead){
+                // Keep a static wreck; recycle only the live tank/controller.
+                const wreck = tank.createWreck();
+                this.scene.add(wreck);
+                this.wrecks.push(wreck);
+                // Move existing impact effects to the wreck before resetting
+                // the live tank. Its cloned root has the same local transform.
+                for (const source of this.tankList){
+                    for (const projectile of source.projectiles){
+                        const impact = projectile.explosion;
+                        if (impact && !impact.dead && impact.anchor === tank.obj){
+                            wreck.add(impact.group);
+                            impact.anchor = wreck;
+                        }
+                    }
+                }
+                this.spawnEnemy(i);
+            }
+        }
+        this.effects = this.effects.filter(effect => { effect.update(); return !effect.dead; });
+        if (this.player.tank.dead){
+            this.mode = "gameover";
+            this.trainingLayout.dataset.mode = "gameover";
+            this.exitPointerLock();
+            this.camera.controls.enabled = false;
+            for (const tank of this.tankList){
+                tank.stopSounds();
+                for (const projectile of tank.projectiles) projectile.dispose();
+                tank.projectiles = [];
+            }
+            this.ui.mode("gameover",this.run);
+            return;
+        }
+        this.ui.updateHUD(this.run,this.player.tank,false);
+    }
+    enterTraining(){
+        if (this.mode !== "title") return;
+        this.renderer.domElement.style.opacity = "1";
+        this.resetPlayWorld();
+        this.mode = "training";
+        this.trainingLayout.dataset.mode = "training";
+        this.camera.listener.setMasterVolume(0);
+        this.trainingWorld ??= this.createWorld();
+        this.activateWorld(this.trainingWorld);
+        this.trainingLayout.style.gridTemplateColumns = "minmax(0,1fr) clamp(300px,25vw,420px)";
+        this.ui.mode("training");
+        this.camera.camera.position.set(0,90000,-90000);
+        this.camera.controls.target.set(0,0,0);
+        this.camera.controls.enabled = true;
+        this.camera.controls.update();
+        if (!this.kaiTrainer) this.kaiTrainer = new KAITrainer(this);
+        this.kaiTrainer.dashboard.obj.style.display = "flex";
+        this.resize();
+    }
+    resize(){
+        this.width = Math.max(1,this.gameViewport.clientWidth);
+        this.height = Math.max(1,this.gameViewport.clientHeight);
         this.camera.camera.aspect = this.width / this.height;
         this.camera.camera.updateProjectionMatrix();
-
-        this.renderer.setSize(this.width, this.height);
+        this.renderer.setSize(this.width,this.height);
     }
     update(){
-        this.current_time=performance.now()
-        if (this.hiddenLastTime!=0){
-            this.last_time=this.hiddenLastTime
-            this.hiddenLastTime=0
+        const now = performance.now();
+        this.time = Math.min(Math.max(0,(now-this.last_time)/1000),1/30)*timescale;
+        this.last_time = now;
+        if (document.hidden) return;
+        switch(this.mode){
+            case "loading":
+                this.ui.loading(this.assetProgress,this.loadingError);
+                if (!this.loadingError && this.envMap &&
+                    Object.values(this.effectAssets).every(Boolean) &&
+                    this.playTanks.every(tank => tank.isReady())){
+                    this.ui.ready();
+                    this.showTitle();
+                }
+                break;
+            case "title": this.updateDemo(); break;
+            case "playing": this.updateGame(); break;
+            case "gameover":
+                this.player.tank.updateState();
+                this.effects = this.effects.filter(effect => {effect.update();return !effect.dead;});
+                break;
+            case "training": this.kaiTrainer.update(); break;
         }
-        const elapsedTime = (this.current_time - this.last_time) / 1000;
-
-        this.time = (
-            kaiTesting
-                ? Math.min(elapsedTime, 1 / 30)
-                : elapsedTime
-        ) * timescale;
-        this.last_time=this.current_time
-        
-        if (kaiTesting) {
-            this.kaiTrainer.update()
-        } else if (this.player.tank.isReady() && this.enemy.tank.isReady()) {
-            this.player.update();
-            this.enemy.update();
-        }
-        
-        this.camera.update();
         this.terrain.renderChunk();
     }
     render(){
-        this.renderer.render(this.scene, this.camera.camera);
+        this.renderer.render(this.scene,this.camera.camera);
     }
 };
+
 
 //actual code
 var gamelis=[new Game(pixelPerMeter)]
