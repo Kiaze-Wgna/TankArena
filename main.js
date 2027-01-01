@@ -1,7 +1,6 @@
 import * as THREE from "three";
 import { Explosion } from "./explosion.js";
 import { KAI } from "./kai.js";
-import { trainedModel } from "./kaiModel.js";
 import { KAITrainingDashboard } from "./kaiDashboard.js";
 import { GLTFLoader } from "jsm/loaders/GLTFLoader.js";
 import { RGBELoader } from "jsm/loaders/RGBELoader.js";
@@ -2454,7 +2453,6 @@ class Game{
             // Enemy
             this.enemy = new Enemy(this,false);
             this.enemy.setTarget(this.player.tank);
-            this.enemy.kai.initiateModel(structuredClone(trainedModel));
         }
         if (kaiTesting){
             this.viewportObserver = new ResizeObserver(() => {
