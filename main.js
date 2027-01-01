@@ -1,14 +1,16 @@
 import * as THREE from "three";
 import { Explosion } from "./explosion.js";
 import { KAI } from "./kai.js";
+import { trainedModel } from "./kaiModel.js";
 import { KAITrainingDashboard } from "./kaiDashboard.js";
 import { GLTFLoader } from "jsm/loaders/GLTFLoader.js";
 import { RGBELoader } from "jsm/loaders/RGBELoader.js";
 import {OrbitControls} from "jsm/controls/OrbitControls.js"
 
 //control panel
-const locked = false;
-const kaiTesting = true;
+const kaiTesting = false;
+const locked = !kaiTesting;
+const smoothKAIOutputs = true;
 const aimReturnGamma = 0.95;
 const projectileReturnGamma = 0.99;
 const sectionPerGeneration = 9;
@@ -1612,6 +1614,7 @@ class Enemy{
         this.movementFrame = 0;
         this.heldMovement = [0, 0];
         this.movementDecision = false;
+        this.smoothedOutputs = null;
         this.kai = new KAI()
     }
     setTarget(target){
@@ -1656,6 +1659,7 @@ class Enemy{
         this.movementFrame = 0;
         this.heldMovement = [0, 0];
         this.movementDecision = false;
+        this.smoothedOutputs = null;
         this.tank.turretPivot.rotation.y = randnum(-Math.PI, Math.PI);
     }
     updateGunElevation(){
@@ -1733,7 +1737,7 @@ class Enemy{
         }// right
         return 1;
     }
-    getActions(kaiOutputs, actionMask, stage = {}) {
+    getActions(kaiOutputs, actionMask, stage = {}, continuousTurret = false) {
         const movementFrames = stage.movementActionFrames ?? 30;
         const movementNeutral = stage.movementNeutral ?? 0.25;
         this.movementDecision = this.movementFrame % movementFrames === 0;
@@ -1749,18 +1753,35 @@ class Enemy{
         return [
             actionMask[0] ? this.heldMovement[0] : 0,
             actionMask[1] ? this.heldMovement[1] : 0,
-            actionMask[2] ? this.getStochasticAction(kaiOutputs[2]) : 0,
+            actionMask[2] ? (continuousTurret ? kaiOutputs[2] : this.getStochasticAction(kaiOutputs[2])) : 0,
             isShootingDecision(this.kai_input, actionMask, stage.shootingRange)
                 ? (Math.random() < kaiOutputs[3] ? 1 : 0) : 0
         ];
     }
+    getGameplayActions(kaiOutputs, actionMask, stage){
+        // Smooth signed controls, not the probability of firing.
+        if (this.smoothedOutputs === null){
+            this.smoothedOutputs = [...kaiOutputs];
+        }
+
+        for (let i = 0; i < 3; i++){
+            const timeConstant = i === 2 ? 0.02 : 0.08;
+            const alpha = 1 - Math.exp(-this.game.time / timeConstant);
+            this.smoothedOutputs[i] += alpha * (kaiOutputs[i] - this.smoothedOutputs[i]);
+        }
+        this.smoothedOutputs[3] = kaiOutputs[3];
+
+        return this.getActions(this.smoothedOutputs, actionMask, stage, true);
+    }
     prepareAction(actionMask = [true, true, true, true], stage = {}){
         let createdProjectile = null;
         this.tank.updateState()
-        if (!this.tank.dead) {
+        if (!this.tank.dead && (kaiTesting || !this.target.dead)) {
             this.kai_input = this.getKAIInputs();
             this.kai.calculate(this.kai_input);
-            this.kai_actions = this.getActions(this.kai.outputs, actionMask, stage);
+            this.kai_actions = !kaiTesting && smoothKAIOutputs
+                ? this.getGameplayActions(this.kai.outputs, actionMask, stage)
+                : this.getActions(this.kai.outputs, actionMask, stage);
             if (this.kai_actions[0] == 1){
                 this.tank.forwards()
             }
@@ -1773,11 +1794,11 @@ class Enemy{
             if (this.kai_actions[1] == -1){
                 this.tank.left()
             }
-            if (this.kai_actions[2] == 1){
-                this.tank.turretRight()
+            if (this.kai_actions[2] > 0){
+                this.tank.turretRight(this.kai_actions[2])
             }
-            if (this.kai_actions[2] == -1){
-                this.tank.turretLeft()
+            if (this.kai_actions[2] < 0){
+                this.tank.turretLeft(-this.kai_actions[2])
             }
             this.updateGunElevation();         
             if (this.kai_actions[3] == 1){
@@ -1830,6 +1851,10 @@ class Player{
             }
         }
         this.tank.updateState()
+        if (this.tank.dead){
+            this.tank.update();
+            return;
+        }
         if (this.game.keyShoot){
             this.tank.shoot();
         }
@@ -2145,11 +2170,11 @@ class Tank{
     left(){
         this.torqueY += tractionForceRatio*this.mass*this.g*(this.objW/2);
     }
-    turretRight(){
-        this.turretPivot.rotation.y -= turretRotationSpeed;
+    turretRight(strength = 1){
+        this.turretPivot.rotation.y -= turretRotationSpeed * strength;
     }
-    turretLeft(){
-        this.turretPivot.rotation.y += turretRotationSpeed;
+    turretLeft(strength = 1){
+        this.turretPivot.rotation.y += turretRotationSpeed * strength;
     }
     updatePosition(){
         //Linear
@@ -2427,8 +2452,9 @@ class Game{
             // Player
             this.player=new Player(this);
             // Enemy
-            this.enemy = new Enemy(this,true);
+            this.enemy = new Enemy(this,false);
             this.enemy.setTarget(this.player.tank);
+            this.enemy.kai.initiateModel(structuredClone(trainedModel));
         }
         if (kaiTesting){
             this.viewportObserver = new ResizeObserver(() => {
@@ -2469,7 +2495,7 @@ class Game{
         
         if (kaiTesting) {
             this.kaiTrainer.update()
-        } else {
+        } else if (this.player.tank.isReady() && this.enemy.tank.isReady()) {
             this.player.update();
             this.enemy.update();
         }
